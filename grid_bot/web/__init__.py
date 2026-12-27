@@ -1,15 +1,9 @@
 """
 grid_bot/web/__init__.py — повний рендер сторінки Grid Bot.
 
-v1.05:
-- маркери малюються на окремому canvas поверх графіка (#chartOverlay)
-  в точній точці (час, ціна), а не над/під свічкою
-- час → timeToCoordinate з інтерполяцією між сусідніми свічками
-- ціна → priceToCoordinate
-- перемальовка на зміну видимого діапазону (зум/пан), resize, fullscreen
-- маркери: вхід ▲/▼ синій, safety ▲/▼ оранжевий, TP exit $ у колі зеленому,
-  SL exit ✕ у колі червоному
-- старий setMarkers прибрано (він завжди above/belowBar — не те, що треба)
+Прибрано цінову лінію Live (і ярлик, і білу пунктирну лінію) — це була лише
+візуалізація поточної ціни. На осі залишається кольоровий ярлик останньої
+свічки (lastValueVisible у candleSeries), який показує close і колір напрямку.
 """
 
 from grid_bot.web.account_bar import render_block_account
@@ -356,8 +350,6 @@ function setupOverlayResize() {
 }
 
 function timeToXPrecise(tsSec) {
-  // Точна координата X для часу (секунди), з інтерполяцією між сусідніми свічками.
-  // Повертає null якщо час поза видимим діапазоном.
   if (!chart || !candleSeries || !currentData) return null;
   const candles = currentData.candles || [];
   if (!candles.length) return null;
@@ -368,7 +360,6 @@ function timeToXPrecise(tsSec) {
   const first = times[0];
   const last = times[times.length - 1];
   if (t < first) return null;
-  // дозволяємо трохи за останню свічку (вона ще формується)
   const avgStep = times.length > 1 ? (last - first) / (times.length - 1) : 60;
   if (t > last + avgStep) return null;
 
@@ -404,7 +395,6 @@ function priceToYPrecise(price) {
 }
 
 function drawTriangleUp(ctx, cx, cy, r, fill, stroke) {
-  // центр трикутника в (cx, cy)
   ctx.beginPath();
   ctx.moveTo(cx, cy - r);
   ctx.lineTo(cx - r, cy + r * 0.7);
@@ -479,7 +469,6 @@ function drawOverlayMarkers() {
   const entryTs = Number(c.entry_ts || 0);
   const entryPrice = Number(c.entry_price || c.p1 || 0);
 
-  // Вхід
   if (entryTs > 0 && entryPrice > 0) {
     const x = timeToXPrecise(entryTs);
     const y = priceToYPrecise(entryPrice);
@@ -490,7 +479,6 @@ function drawOverlayMarkers() {
     }
   }
 
-  // Safety filled
   safetyFills.forEach(sf => {
     if (!sf || !sf.ts || !sf.price) return;
     const x = timeToXPrecise(sf.ts);
@@ -502,7 +490,6 @@ function drawOverlayMarkers() {
     }
   });
 
-  // Last exit
   const le = currentData.last_exit;
   if (le && le.ts && le.price) {
     const x = timeToXPrecise(le.ts);
@@ -636,25 +623,13 @@ function drawChart(data) {
   if (c.tp) lines.push({ price: c.tp, color: "#089981", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "TP" });
   if (c.sl) lines.push({ price: c.sl, color: "#f23645", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "SL" });
 
-  const live = data.current_price;
-  if (live) {
-    lines.push({
-      price: live,
-      color: "rgba(255,255,255,0.7)",
-      lineWidth: 1,
-      lineStyle: 2,
-      axisLabelVisible: true,
-      title: "Live"
-    });
-  }
+  // Live priceLine прибрано — див. docstring вище.
 
   lines.forEach(l => {
     const pl = candleSeries.createPriceLine(l);
     priceLines.push(pl);
   });
 
-  // v1.05: lightweight-charts setMarkers не використовуємо (він завжди above/belowBar).
-  // Маркери малюємо на overlay canvas точно в (час, ціна).
   candleSeries.setMarkers([]);
 
   const total = candles.length;
@@ -672,7 +647,7 @@ function drawChart(data) {
   if (symEl) {
     symEl.innerText = (data.symbol || '—') + (data.direction ? ' ' + data.direction : '');
   }
-  document.getElementById('chartPrice').innerText = live ? ('$' + live.toFixed(4)) : '—';
+  document.getElementById('chartPrice').innerText = data.current_price ? ('$' + Number(data.current_price).toFixed(4)) : '—';
 
   requestAnimationFrame(drawOverlayMarkers);
 }
