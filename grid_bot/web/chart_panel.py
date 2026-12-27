@@ -1,10 +1,8 @@
 """
 grid_bot/web/chart_panel.py — панель графіка Grid Bot.
 
-v1.03:
-- кнопка «Розгорнути» / «Згорнути» (fullscreen)
-- контейнер тултіпа #chartTooltip (час + OHLC при наведенні/торканні)
-- id="chartCard" для fullscreen-режиму
+v1.05:
+- додано canvas #chartOverlay поверх графіка для точних маркерів (час+ціна)
 """
 
 
@@ -25,8 +23,9 @@ def render_block_chart(state: dict) -> str:
           <button type="button" class="btn-gray" id="chartFullscreenBtn" onclick="toggleChartFullscreen()" style="padding:6px 9px;font-size:11px;">⛶ Розгорнути</button>
         </div>
       </div>
-      <div class="chart-frame">
+      <div class="chart-frame" id="chartFrame">
         <div id="chart"></div>
+        <canvas id="chartOverlay"></canvas>
         <div id="chartTooltip"></div>
       </div>
       <div class="legend">
