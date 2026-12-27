@@ -1,8 +1,13 @@
 """
 grid_bot/web/__init__.py — повний рендер сторінки Grid Bot.
 
-v1.02: новий drawChart — кольорові лінії за станом safety (filled/active/pending),
-       маркери на свічках (вхід, safety-fills, останнє закриття TP/SL).
+v1.03:
+- маркери без тексту: вхід і заповнені safety — трикутники ▲/▼
+- TP exit — «$» на зеленому кружку, SL exit — «✕» на червоному
+- тултіп при наведенні/торканні: час + OHLC
+- відступ справа 3 свічки
+- кнопка «Розгорнути/Згорнути» (fullscreen), Esc — вихід
+- короткі підписи ліній (P1, S1, TP, SL, Avg, Live)
 """
 
 from grid_bot.web.account_bar import render_block_account
@@ -57,6 +62,40 @@ def render_grid_bot_page(state: dict) -> str:
   .chart-frame { position: relative; width: 100%; height: 400px; background: #0f131a; border: 1px solid #323846; border-radius: 8px; overflow: hidden; }
   #chart { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
   .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: #8c93a3; margin-top: 6px; }
+  #chartTooltip {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 30;
+    display: none;
+    background: rgba(15, 19, 26, 0.92);
+    border: 1px solid #323846;
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-family: monospace;
+    font-size: 11px;
+    line-height: 1.45;
+    color: #e1e3ea;
+    pointer-events: none;
+    white-space: nowrap;
+  }
+  .chart-card.fullscreen {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    border-radius: 0;
+    background: #0f131a;
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    padding: 10px;
+  }
+  .chart-card.fullscreen .chart-frame {
+    flex: 1 1 auto;
+    height: auto !important;
+    min-height: 0;
+  }
 
   .bot-list { display: flex; flex-direction: column; gap: 6px; }
   .bot-item { background: #0f131a; border: 1px solid #262b38; border-radius: 8px; padding: 8px 10px; cursor: pointer; transition: all 0.15s; }
@@ -115,6 +154,7 @@ let currentData = null;
 let latestLogs = [];
 window._gridLoading = false;
 window._lastActiveKey = undefined;
+window._chartKey = null;
 
 function showBanner(msg) {
   const b = document.getElementById('jsErrorBanner');
@@ -288,6 +328,21 @@ function snapTimeToCandles(ts, candles) {
   return before.time;
 }
 
+function toggleChartFullscreen() {
+  const card = document.getElementById('chartCard');
+  const btn = document.getElementById('chartFullscreenBtn');
+  if (!card) return;
+  const on = card.classList.toggle('fullscreen');
+  if (btn) btn.innerText = on ? '🗗 Згорнути' : '⛶ Розгорнути';
+  document.body.style.overflow = on ? 'hidden' : '';
+  setTimeout(() => {
+    if (chart) {
+      chart.timeScale().applyOptions({ rightOffset: 3 });
+      if (currentData) drawChart(currentData);
+    }
+  }, 80);
+}
+
 function drawChart(data) {
   const candles = data.candles || [];
   const container = document.getElementById('chart');
@@ -296,12 +351,42 @@ function drawChart(data) {
       autoSize: true,
       layout: { background: { type: "solid", color: "#0f131a" }, textColor: "#8c93a3" },
       grid: { vertLines: { color: "#1f2430" }, horzLines: { color: "#1f2430" } },
-      timeScale: { visible: true, borderColor: "#323846", borderVisible: true, timeVisible: true, secondsVisible: false, rightOffset: 5 },
+      timeScale: {
+        visible: true,
+        borderColor: "#323846",
+        borderVisible: true,
+        timeVisible: true,
+        secondsVisible: false,
+        rightOffset: 3
+      },
       rightPriceScale: { borderColor: "#323846", borderVisible: true, scaleMargins: { top: 0.06, bottom: 0.20 } },
       crosshair: { mode: 0 }
     });
     candleSeries = chart.addCandlestickSeries({
       upColor: "#089981", downColor: "#f23645", borderVisible: false, wickUpColor: "#089981", wickDownColor: "#f23645"
+    });
+
+    chart.subscribeCrosshairMove(param => {
+      const tip = document.getElementById('chartTooltip');
+      if (!tip) return;
+      if (!param || !param.time || !param.point || !candleSeries) {
+        tip.style.display = 'none';
+        return;
+      }
+      const d = param.seriesData ? param.seriesData.get(candleSeries) : null;
+      if (!d) {
+        tip.style.display = 'none';
+        return;
+      }
+      const dt = new Date(param.time * 1000);
+      const timeStr = dt.toLocaleString('uk-UA', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      tip.innerHTML =
+        'Час: ' + escapeHtml(timeStr) +
+        '<br>O: ' + Number(d.open).toFixed(4) +
+        ' H: ' + Number(d.high).toFixed(4) +
+        ' L: ' + Number(d.low).toFixed(4) +
+        ' C: ' + Number(d.close).toFixed(4);
+      tip.style.display = 'block';
     });
   }
   candleSeries.setData(candles);
@@ -327,7 +412,6 @@ function drawChart(data) {
 
   const lines = [];
 
-  // Вхід
   if (entryPrice > 0) {
     lines.push({
       price: entryPrice,
@@ -335,11 +419,10 @@ function drawChart(data) {
       lineWidth: 2,
       lineStyle: 0,
       axisLabelVisible: true,
-      title: "ВХІД"
+      title: "P1"
     });
   }
 
-  // Середня (якщо != входу)
   if (avgPrice > 0 && Math.abs(avgPrice - entryPrice) > 1e-6) {
     lines.push({
       price: avgPrice,
@@ -347,11 +430,10 @@ function drawChart(data) {
       lineWidth: 2,
       lineStyle: 0,
       axisLabelVisible: true,
-      title: "Середня"
+      title: "Avg"
     });
   }
 
-  // Safety (три стани)
   safetyLevels.forEach((lv, i) => {
     const qty = safetyQtys[i] !== undefined ? safetyQtys[i] : "";
     let color, style, width, title;
@@ -359,17 +441,17 @@ function drawChart(data) {
       color = "#8c93a3";
       style = 2;
       width = 1;
-      title = "S" + (i + 1) + " ✓" + (qty !== "" ? " " + qty : "");
+      title = "S" + (i + 1) + " ✓";
     } else if (activeSet.has(i)) {
       color = "#f59e0b";
       style = 0;
       width = 2;
-      title = "S" + (i + 1) + (qty !== "" ? " " + qty : "");
+      title = "S" + (i + 1);
     } else {
       color = "rgba(245,158,11,0.4)";
       style = 2;
       width = 1;
-      title = "S" + (i + 1) + (qty !== "" ? " " + qty : "");
+      title = "S" + (i + 1);
     }
     lines.push({
       price: lv,
@@ -381,11 +463,9 @@ function drawChart(data) {
     });
   });
 
-  // TP / SL
   if (c.tp) lines.push({ price: c.tp, color: "#089981", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "TP" });
   if (c.sl) lines.push({ price: c.sl, color: "#f23645", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "SL" });
 
-  // Live
   const live = data.current_price;
   if (live) {
     lines.push({
@@ -403,7 +483,7 @@ function drawChart(data) {
     priceLines.push(pl);
   });
 
-  // === Маркери ===
+  // === Маркери (без тексту для входу/safety) ===
   const markers = [];
   const dirPosition = dir === "LONG" ? "belowBar" : "aboveBar";
   const dirShape = dir === "LONG" ? "arrowUp" : "arrowDown";
@@ -413,8 +493,7 @@ function drawChart(data) {
       time: snapTimeToCandles(entryTs, candles),
       position: dirPosition,
       color: "#3b82f6",
-      shape: dirShape,
-      text: "ВХІД " + Number(entryPrice).toFixed(4)
+      shape: dirShape
     });
   }
 
@@ -428,37 +507,48 @@ function drawChart(data) {
       time: snapTimeToCandles(ts, candles),
       position: dirPosition,
       color: "#f59e0b",
-      shape: "circle",
-      text: "S" + (i + 1) + " @ " + Number(lv).toFixed(4)
+      shape: dirShape
     });
   });
 
-  // Останнє закриття (TP/SL) з history
   const le = data.last_exit;
-  if (le && le.ts && le.price) {
-    const isTP = String(le.reason || "").toUpperCase() === "TP";
-    markers.push({
-      time: snapTimeToCandles(Number(le.ts), candles),
-      position: isTP ? "aboveBar" : "belowBar",
-      color: isTP ? "#089981" : "#f23645",
-      shape: isTP ? "arrowUp" : "arrowDown",
-      text: (le.reason || "") + (le.pnl !== null && le.pnl !== undefined ? " " + (le.pnl >= 0 ? "+" : "") + le.pnl + "$" : "")
-    });
+  if (le && le.ts && le.price && candles.length) {
+    const minT = candles[0].time - 3600;
+    const maxT = candles[candles.length - 1].time + 3600;
+    if (Number(le.ts) >= minT && Number(le.ts) <= maxT) {
+      const isTP = String(le.reason || "").toUpperCase() === "TP";
+      markers.push({
+        time: snapTimeToCandles(Number(le.ts), candles),
+        position: isTP ? "aboveBar" : "belowBar",
+        color: isTP ? "#089981" : "#f23645",
+        shape: "circle",
+        text: isTP ? "$" : "✕"
+      });
+    }
   }
 
-  // Сортування + дедуплікація
   markers.sort((a, b) => a.time - b.time);
   const seenMk = new Set();
   const uniqMarkers = [];
   markers.forEach(m => {
-    const key = m.time + "|" + m.text;
+    const key = m.time + "|" + (m.text || "") + "|" + (m.color || "") + "|" + (m.shape || "") + "|" + (m.position || "");
     if (seenMk.has(key)) return;
     seenMk.add(key);
     uniqMarkers.push(m);
   });
   candleSeries.setMarkers(uniqMarkers);
 
-  chart.timeScale().fitContent();
+  // Відступ справа 3 свічки (при зміні символу/ТФ)
+  const total = candles.length;
+  const chartKey = (data.symbol || '') + '|' + (data.tf || '') + '|' + (data.key || '');
+  if (total > 0 && window._chartKey !== chartKey) {
+    window._chartKey = chartKey;
+    const visibleBars = Math.min(total, 160);
+    chart.timeScale().setVisibleLogicalRange({
+      from: Math.max(0, total - visibleBars),
+      to: total + 3
+    });
+  }
 
   const symEl = document.getElementById('chartSymbol');
   if (symEl) {
@@ -805,6 +895,13 @@ async function pollState() {
   const ms = window._gridLoading ? 2000 : 3000;
   setTimeout(pollState, ms);
 }
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const card = document.getElementById('chartCard');
+    if (card && card.classList.contains('fullscreen')) toggleChartFullscreen();
+  }
+});
 
 window.addEventListener('load', () => {
   pollState();
