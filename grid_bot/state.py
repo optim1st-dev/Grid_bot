@@ -5,7 +5,7 @@ grid_bot/state.py — глобальний стан Grid Bot, дефолти, л
 - grid_state              — глобальний словник стану
 - DEFAULT_SETTINGS        — дефолти налаштувань (без oco_off)
 - DEFAULT_STATS           — дефолти агрегату статистики
-- DEFAULT_CYCLE           — дефолти циклу
+- DEFAULT_CYCLE           — дефолти циклу (+ entry_ts, entry_price, safety_fills)
 - LOGS_FLUSH_SEC          — інтервал збереження логів (15 с)
 - LOGS_LIMIT              — максимум записів у буфері (300)
 - split_key(key)          — "SOLUSDT_SHORT" → ("SOLUSDT", "SHORT")
@@ -96,6 +96,10 @@ DEFAULT_CYCLE = {
     "paused": True,
     "wait_started": 0,
     "started_at": 0,
+    # v1.02: для маркерів на графіку
+    "entry_ts": 0,
+    "entry_price": 0.0,
+    "safety_fills": [],
 }
 
 LOGS_FLUSH_SEC = 15
@@ -105,10 +109,7 @@ LOGS_LIMIT = 300
 def split_key(key: str):
     """
     Розбирає ключ інстансу.
-
     "SOLUSDT_SHORT" → ("SOLUSDT", "SHORT")
-    "BTCUSDT_LONG"  → ("BTCUSDT", "LONG")
-    Якщо суфікс не LONG/SHORT → (key, None).
     """
     k = (key or "").strip().upper()
     parts = k.split("_")
@@ -118,17 +119,7 @@ def split_key(key: str):
 
 
 def new_instance(key: str, settings: dict = None) -> dict:
-    """
-    Створює новий інстанс бота.
-
-    Структура:
-    - key, symbol, direction
-    - settings (злиті з DEFAULT_SETTINGS)
-    - cycle (копія DEFAULT_CYCLE)
-    - cycle_id, status, paused
-    - tick_size, qty_step (дефолти, оновляться з інструментів)
-    - actual_pidx, last_price, position_cache, position_cache_ts
-    """
+    """Створює новий інстанс бота."""
     sym, direction = split_key(key)
     direction = direction or "SHORT"
 
@@ -168,14 +159,7 @@ def get_instance(key: str):
 
 
 def add_grid_log(msg: str, category: str = "system", key: str = ""):
-    """
-    Додає запис у журнал подій Grid Bot.
-
-    Пише на початок grid_state["logs"]:
-        {time, category, key, text}
-    Обрізає буфер до LOGS_LIMIT.
-    Ставить logs_dirty=True (щоб flush_logs зберіг на Диск).
-    """
+    """Додає запис у журнал подій Grid Bot."""
     grid_state["logs"].insert(0, {
         "time": time.strftime("%H:%M:%S"),
         "category": category,
