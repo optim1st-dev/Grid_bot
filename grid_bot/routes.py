@@ -10,6 +10,9 @@ Blueprint /grid_bot.
 - ендпоінти /, /api/ping, /api/logs, /api/state, /api/chart_data,
   /api/settings, /api/start, /api/pause, /api/stop, /api/close_reset,
   /api/bot/list, /api/bot/create, /api/bot/select, /api/bot/delete, /api/diag
+
+_bot_summary тепер віддає також settings (щоб UI показував налаштування кожного бота).
+/api/state віддає settings для активного бота.
 """
 
 import time
@@ -172,10 +175,14 @@ def _resolve_key_payload(payload):
 
 
 def _bot_summary(key, inst):
-    """Короткий опис бота для списку."""
+    """
+    Короткий опис бота для списку.
+    Включає settings (щоб UI показував налаштування кожного бота).
+    """
     pos_cache = inst.get("position_cache")
     if pos_cache is None:
         pos_cache = (grid_state.get("positions_cache") or {}).get(key)
+    s = inst.get("settings") or {}
     return {
         "key": key,
         "symbol": inst["symbol"],
@@ -185,6 +192,7 @@ def _bot_summary(key, inst):
         "cycle_id": inst.get("cycle_id", 0),
         "position": pos_cache if pos_cache else None,
         "active": grid_state.get("active_key") == key,
+        "settings": dict(s),
     }
 
 
@@ -277,6 +285,7 @@ def api_state():
             "symbol": inst["symbol"] if inst else "",
             "direction": inst["direction"] if inst else "",
             "cycle_id": inst.get("cycle_id", 0) if inst else 0,
+            "settings": dict(inst["settings"]) if inst else {},
             "balance": engine.get_balance(),
             "position": pos_data,
             "cycle": {
