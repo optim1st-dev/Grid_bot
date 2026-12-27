@@ -1,20 +1,8 @@
 """
 grid_bot/cycle.py — життєвий цикл одного інстансу Grid Bot.
 
-Містить:
-- _find_position_with_fallback  — пошук позиції з fallback по positionIdx
-- _find_base_open               — перевірка, чи базовий ліміт висить
-- _find_base_exec               — перевірка, чи базовий ордер виконано
-- start_new_cycle_for           — старт нового циклу
-- build_grid_after_base         — після виконання базового ордера
-- check_position                — моніторинг активної позиції
-- check_base_fill               — моніторинг очікування базового ліміту
-- determine_close_reason        — SL (True) чи TP (False)
-- get_exchange_pnl              — PnL з біржі через get_closed_pnl
-- on_cycle_closed               — закриття циклу (історія, статистика)
-- check_trailing                — пауза після TP → новий цикл
-- reposition_base_limit         — перестановка базового ліміту
-- close_first                   — примусове закриття позиції по ринку
+v1.02: запис entry_ts, entry_price, safety_fills; exit_ts/exit_price/exit_reason
+       у history для маркерів на графіку.
 """
 
 import time
@@ -29,7 +17,6 @@ BASE_FILL_TIMEOUT_SEC = 60
 
 
 def _pidx(inst):
-    """Локальна копія engine.pidx."""
     actual = inst.get("actual_pidx")
     if actual is not None:
         try:
@@ -40,20 +27,14 @@ def _pidx(inst):
 
 
 def _base_side(inst):
-    """Локальна копія engine.base_side."""
     return "Sell" if inst["direction"] == "SHORT" else "Buy"
 
 
 def _close_side(inst):
-    """Локальна копія engine.close_side."""
     return "Buy" if inst["direction"] == "SHORT" else "Sell"
 
 
 def _find_position_with_fallback(sym, pidx, key=""):
-    """
-    Шукає позицію по точному positionIdx. Якщо не знайдено — шукає будь-яку.
-    Повертає (pos, actual_pidx) або (None, None).
-    """
     pos = exchange.get_position(sym, position_idx=pidx, key=key)
     if pos and float(pos.get("size", 0)) > 0:
         return pos, None
@@ -76,10 +57,6 @@ def _find_position_with_fallback(sym, pidx, key=""):
 
 
 def _find_base_open(orders, c, inst):
-    """
-    Перевіряє, чи базовий лімітний ордер все ще висить на біржі.
-    Спочатку по base_order_id, потім по збігу side+qty.
-    """
     base_oid = c.get("base_order_id")
     if base_oid:
         for o in orders:
@@ -106,10 +83,6 @@ def _find_base_open(orders, c, inst):
 
 
 def _find_base_exec(execs, c, inst):
-    """
-    Перевіряє, чи був базовий ордер виконаний (по execQty ≈ base_qty).
-    Повертає запис виконання або None.
-    """
     base_side = _base_side(inst)
     bq = float(c.get("base_qty", 0))
     if bq <= 0:
@@ -127,19 +100,7 @@ def _find_base_exec(execs, c, inst):
 
 
 def start_new_cycle_for(key, inst):
-    """
-    Старт нового циклу для інстансу.
-
-    Алгоритм:
-    1. Отримати баланс, ціну, інструменти (tick_size, qty_step, min_qty).
-    2. Перевірити, що немає відкритої позиції.
-    3. Встановити плече і маржу.
-    4. Розрахувати p1, safety_levels, base_qty, safety_qtys, sl_price.
-    5. Виставити базовий ордер (Market або Limit).
-    6. Записати cycle.
-    7. Якщо Market — одразу build_grid_after_base.
-    8. Якщо Limit — статус WAITING_BASE_FILL.
-    """
+    """Старт нового циклу для інстансу."""
     from grid_bot import engine
 
     s = inst["settings"]
@@ -230,6 +191,7 @@ def start_new_cycle_for(key, inst):
     grid_state.setdefault("last_prices", {})[sym] = p1
 
     inst["cycle_id"] = int(inst.get("cycle_id") or 0) + 1
+    now_ts = int(time.time())
     inst["cycle"] = {
         "cycle_id": inst["cycle_id"],
         "direction": d,
@@ -250,6 +212,9 @@ def start_new_cycle_for(key, inst):
         "paused": False,
         "wait_started": 0 if base_filled else time.time(),
         "started_at": time.time(),
+        "entry_ts": now_ts if base_filled else 0,
+        "entry_price": p1 if base_filled else 0.0,
+        "safety_fills": [],
     }
 
     if not base_filled:
@@ -262,17 +227,7 @@ def start_new_cycle_for(key, inst):
 
 
 def build_grid_after_base(key, inst):
-    """
-    Виконується після заповнення базового ордера.
-
-    Алгоритм:
-    1. Розрахувати TP від avg_price.
-    2. Перевірити/перерахувати safety-напрямок.
-    3. Виставити safety-ліміти.
-    4. Встановити SL/TP на позицію.
-    5. Записати в лог ПОВНИЙ ПЛАН ЦИКЛУ (Base, S1..Sn з qty, TP, SL).
-    6. Статус RUNNING.
-    """
+    """Виконується після заповнення базового ордера."""
     s = inst["settings"]
     c = inst["cycle"]
     sym = inst["symbol"]
@@ -293,7 +248,12 @@ def build_grid_after_base(key, inst):
         sym, sl=c["sl"] if c["sl"] else None, tp=c["tp"], position_idx=pidx, key=key
     )
 
-    # Повний план циклу в лог (для людини і для AI)
+    # v1.02: якщо entry_ts ще не встановлено — встановити
+    if not c.get("entry_ts"):
+        c["entry_ts"] = int(time.time())
+        c["entry_price"] = float(c.get("p1") or c.get("avg_price") or 0)
+
+    # Повний план циклу в лог
     plan_lines = [f"ПЛАН ЦИКЛУ #{inst['cycle_id']} ({d} {sym}):"]
     plan_lines.append(f"  Base: {c.get('base_qty', 0)} @ {float(c.get('p1', 0)):.4f}")
     _sl_plan = c.get("safety_levels") or []
@@ -313,18 +273,7 @@ def build_grid_after_base(key, inst):
 
 
 def check_position(key, inst):
-    """
-    Моніторинг активної позиції.
-
-    Алгоритм:
-    1. Отримати позицію, оновити кеш.
-    2. Якщо позиції немає → determine_close_reason + on_cycle_closed.
-    3. Якщо size > total_qty (заповнились safety):
-       - перерахувати filled_safety, total_qty, avg_price, tp
-       - set_trading_stop з новим TP
-       - place_pending_safeties
-       - persist_cycle
-    """
+    """Моніторинг активної позиції."""
     from grid_bot import engine
 
     s = inst["settings"]
@@ -353,6 +302,21 @@ def check_position(key, inst):
             else:
                 break
         if len(filled) > len(c["filled_safety"]):
+            # v1.02: зафіксувати час нових safety-заповнень
+            prev_filled = set(c.get("filled_safety") or [])
+            new_indices = [i for i in filled if i not in prev_filled]
+            if new_indices:
+                sf_list = list(c.get("safety_fills") or [])
+                now_ts = int(time.time())
+                for ni in new_indices:
+                    sf_list.append({
+                        "i": ni,
+                        "ts": now_ts,
+                        "price": float(c["safety_levels"][ni]) if ni < len(c["safety_levels"]) else 0,
+                        "qty": float(c["safety_qtys"][ni]) if ni < len(c["safety_qtys"]) else 0,
+                    })
+                c["safety_fills"] = sf_list
+
             c["filled_safety"] = filled
             c["total_qty"] = size
             c["avg_price"] = avg
@@ -371,18 +335,7 @@ def check_position(key, inst):
 
 
 def check_base_fill(key, inst):
-    """
-    Моніторинг очікування базового ліміту (WAITING_BASE_FILL).
-
-    Алгоритм:
-    1. Знайти позицію (з fallback по positionIdx). Якщо є — base_filled=True,
-       build_grid_after_base, persist_cycle.
-    2. Drift-перестановка: якщо ціна пішла від ліміту > max_drift_pct — reposition_base_limit.
-    3. Якщо базовий ліміт висить (find_base_open) — return.
-    4. Якщо базова операція виконана, але позиції немає (find_base_exec) —
-       determine_close_reason + on_cycle_closed.
-    5. Якщо таймаут 60 с — cancel_all + IDLE + delete_cycle.
-    """
+    """Моніторинг очікування базового ліміту."""
     from grid_bot import engine
 
     if inst["status"] != "WAITING_BASE_FILL":
@@ -462,10 +415,7 @@ def check_base_fill(key, inst):
 
 
 def determine_close_reason(inst):
-    """
-    Визначає причину закриття позиції по останніх виконаннях.
-    Повертає True якщо SL, False якщо TP (або невідомо).
-    """
+    """Визначає причину закриття позиції по останніх виконаннях. True = SL, False = TP."""
     sym = inst["symbol"]
     c = inst["cycle"]
     pidx = _pidx(inst)
@@ -496,10 +446,7 @@ def determine_close_reason(inst):
 
 
 def get_exchange_pnl(sym, direction, since_ts_ms=None, total_qty=None):
-    """
-    Тягне closedPnl з біржі за останні 3 хв (або з since_ts_ms).
-    Фільтрує по qty. Повертає суму або None.
-    """
+    """Тягне closedPnl з біржі за останні 3 хв (або з since_ts_ms)."""
     try:
         records = exchange.get_closed_pnl(sym, limit=50)
         if not records:
@@ -535,16 +482,7 @@ def get_exchange_pnl(sym, direction, since_ts_ms=None, total_qty=None):
 
 
 def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
-    """
-    Закриття циклу.
-
-    Алгоритм:
-    1. cancel_all_orders.
-    2. Отримати PnL (з біржі або з балансу).
-    3. Записати в історію, оновити статистику.
-    4. Видалити файл циклу.
-    5. Якщо SL — PAUSED; якщо TP — WAITING_TRAILING.
-    """
+    """Закриття циклу."""
     from grid_bot import engine
 
     s = inst["settings"]
@@ -579,6 +517,9 @@ def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
         "cycle", key
     )
 
+    exit_ts = int(time.time())
+    exit_price = float((c.get("tp") if not by_sl else c.get("sl")) or 0)
+
     record = {
         "key": key,
         "cycle_id": inst.get("cycle_id", 0),
@@ -598,6 +539,13 @@ def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
         "balance_after": round(balance_end, 2),
         "reason": reason,
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        # v1.02: для маркерів на графіку
+        "entry_ts": c.get("entry_ts", 0),
+        "entry_price": c.get("entry_price", 0),
+        "safety_fills": list(c.get("safety_fills") or []),
+        "exit_ts": exit_ts,
+        "exit_price": exit_price,
+        "exit_reason": reason,
     }
     storage.append_history(record)
 
@@ -659,11 +607,7 @@ def check_trailing(key, inst):
 
 
 def reposition_base_limit(key, inst):
-    """
-    Переставляє базовий ліміт (скасувати старий, виставити новий по поточній ціні).
-
-    Повертає True якщо успішно, False якщо не вдалося.
-    """
+    """Переставляє базовий ліміт по поточній ціні."""
     from grid_bot import engine
 
     s = inst["settings"]
@@ -726,6 +670,10 @@ def reposition_base_limit(key, inst):
     c["base_filled"] = False
     c["total_qty"] = 0.0
     c["wait_started"] = time.time()
+    # v1.02: новий базовий ліміт — скидаємо entry/safety_fills
+    c["entry_ts"] = 0
+    c["entry_price"] = 0.0
+    c["safety_fills"] = []
 
     inst["last_price"] = p1
     grid_state.setdefault("last_prices", {})[sym] = p1
@@ -741,10 +689,7 @@ def reposition_base_limit(key, inst):
 
 
 def close_first(key):
-    """
-    Примусове закриття позиції по ринку + скидання циклу.
-    Виклик з /api/close_reset.
-    """
+    """Примусове закриття позиції по ринку + скидання циклу."""
     from grid_bot import engine
 
     inst = grid_state["instances"].get(key)
