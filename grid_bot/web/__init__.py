@@ -5,9 +5,13 @@ render_grid_bot_page(state) → HTML з усіма блоками і JS:
 - блоки: account_bar, settings_panel, bots_panel, chart_panel,
   history_panel, logs_panel
 - JS: опитування /grid_bot/api/state, lightweight-charts, кнопки управління,
-  рендер списку ботів, статистики, історії, логів.
+  рендер списку ботів з налаштуваннями, синхронізація панелі налаштувань
+  при зміні активного бота, статистика, історія, логи.
 
-Прибрано oco_off з saveSettings() (OCO немає в v1.00).
+Зміни v1.01:
+- Картка кожного бота показує його поточні налаштування (плече/маржа/ризик/...).
+- Панель «Налаштування» автоматично підтягує налаштування активного бота
+  через /api/state (виправляє «Активний бот: —» і старі дефолтні значення).
 """
 
 from grid_bot.web.account_bar import render_block_account
@@ -80,6 +84,8 @@ def render_grid_bot_page(state: dict) -> str:
   .bot-meta { font-size: 11px; color: #8c93a3; }
   .bot-btns { display: flex; gap: 4px; }
   .bot-btn { padding: 4px 8px; font-size: 11px; min-width: 28px; }
+  .bot-settings { font-size: 11px; color: #a8b0c2; margin-top: 5px; padding: 5px 7px; background: #131826; border: 1px solid #262b38; border-radius: 5px; line-height: 1.55; }
+  .bot-settings b { color: #e1e3ea; font-weight: 600; }
 
   .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
   .stat-box { background: #0f131a; border: 1px solid #262b38; border-radius: 8px; padding: 9px; }
@@ -117,6 +123,7 @@ let priceLines = [];
 let currentData = null;
 let latestLogs = [];
 window._gridLoading = false;
+window._lastActiveKey = undefined;
 
 function showBanner(msg) {
   const b = document.getElementById('jsErrorBanner');
@@ -345,6 +352,71 @@ function drawChart(data) {
   document.getElementById('chartPrice').innerText = live ? ('$' + live.toFixed(4)) : '—';
 }
 
+function applyActiveBotHeader(key, symbol, direction) {
+  const el = document.getElementById('activeBotInfo');
+  if (!el) return;
+  const dirColor = direction === 'LONG' ? '#089981' : '#f23645';
+  const sym = escapeHtml(symbol || '—');
+  const dir = escapeHtml(direction || '');
+  el.innerHTML =
+    '<div style="color:#8c93a3;margin-bottom:3px;">Активний бот:</div>' +
+    '<div style="font-size:14px;font-weight:bold;color:#fff;">' +
+    sym + ' <span style="color:' + dirColor + ';">' + dir + '</span>' +
+    '</div>';
+}
+
+function applySettingsToForm(s) {
+  if (!s || typeof s !== 'object') return;
+  function setVal(id, val) {
+    const el = document.getElementById(id);
+    if (el) el.value = (val === null || val === undefined) ? '' : val;
+  }
+  function setChk(id, val) {
+    const el = document.getElementById(id);
+    if (el) el.checked = !!val;
+  }
+  setVal('f_leverage', s.leverage !== undefined ? s.leverage : 10);
+  setVal('f_margin_mode', s.margin_mode || 'CROSS');
+  setVal('f_risk_pct', s.risk_pct !== undefined ? s.risk_pct : 2.0);
+  setVal('f_step_pct', s.step_pct !== undefined ? s.step_pct : 1.5);
+  setVal('f_multiplier', s.multiplier !== undefined ? s.multiplier : 1.5);
+  setVal('f_safety_count', s.safety_count !== undefined ? s.safety_count : 5);
+  setVal('f_max_active_limits', s.max_active_limits !== undefined ? s.max_active_limits : 3);
+  setVal('f_tp_offset_pct', s.tp_offset_pct !== undefined ? s.tp_offset_pct : 1.1);
+  setVal('f_sl_pct', s.sl_pct !== undefined ? s.sl_pct : 9.8);
+  setChk('f_no_sl', s.no_sl);
+  setVal('f_pause_sec', s.pause_sec !== undefined ? s.pause_sec : 5);
+  setVal('f_base_order_type', s.base_order_type || 'Market');
+  setVal('f_base_limit_price', s.base_limit_price !== undefined ? s.base_limit_price : 0.0);
+  setVal('f_base_limit_max_drift_pct', s.base_limit_max_drift_pct !== undefined ? s.base_limit_max_drift_pct : 0.2);
+}
+
+function renderBotSettingsLine(b) {
+  const s = b.settings || {};
+  const lev = (s.leverage !== undefined && s.leverage !== null) ? Math.round(Number(s.leverage)) : '?';
+  const mm = s.margin_mode || '?';
+  const risk = (s.risk_pct !== undefined && s.risk_pct !== null) ? s.risk_pct : '?';
+  const step = (s.step_pct !== undefined && s.step_pct !== null) ? s.step_pct : '?';
+  const mult = (s.multiplier !== undefined && s.multiplier !== null) ? s.multiplier : '?';
+  const sc = (s.safety_count !== undefined && s.safety_count !== null) ? s.safety_count : '?';
+  const tp = (s.tp_offset_pct !== undefined && s.tp_offset_pct !== null) ? s.tp_offset_pct : '?';
+  const sl = (s.sl_pct !== undefined && s.sl_pct !== null) ? s.sl_pct : '?';
+  const baseType = s.base_order_type || '?';
+  const maxLim = (s.max_active_limits !== undefined && s.max_active_limits !== null) ? s.max_active_limits : '?';
+  const noSl = s.no_sl ? ' <b style="color:#f23645;">(без SL)</b>' : '';
+  return (
+    '<b>' + escapeHtml(String(lev)) + 'x</b> ' + escapeHtml(mm) +
+    ' · ризик <b>' + escapeHtml(String(risk)) + '%</b>' +
+    ' · крок <b>' + escapeHtml(String(step)) + '%</b>' +
+    ' · множ <b>' + escapeHtml(String(mult)) + '</b>' +
+    ' · S×<b>' + escapeHtml(String(sc)) + '</b>' +
+    ' · TP <b>' + escapeHtml(String(tp)) + '%</b>' +
+    ' · SL <b>' + escapeHtml(String(sl)) + '%</b>' + noSl +
+    ' · <b>' + escapeHtml(baseType) + '</b>' +
+    ' · лімітів <b>' + escapeHtml(String(maxLim)) + '</b>'
+  );
+}
+
 function renderBotList(bots, activeKey, loading) {
   const container = document.getElementById('botsList');
   if (!container) return;
@@ -382,14 +454,22 @@ function renderBotList(bots, activeKey, loading) {
       'PAUSED': 'bot-st-paused',
       'IDLE': 'bot-st-idle',
     }[b.status] || 'bot-st-idle';
+
+    const pos = b.position;
+    const posStr = pos
+      ? ' · поз: <b>' + escapeHtml(String(pos.size)) + '</b> @ <b>' + escapeHtml(String(pos.avg)) + '</b>' +
+        ' · PnL <b style="color:' + ((Number(pos.pnl) || 0) >= 0 ? '#089981' : '#f23645') + ';">' + escapeHtml(String(pos.pnl)) + '$</b>'
+      : '';
+
     return `
       <div class="${cls}" onclick="selectBot('${b.key}')">
         <div class="bot-line">
-          <span class="bot-key">${b.symbol} <span class="${dirCls}">${b.direction}</span></span>
-          <span class="bot-status ${statusCls}">${b.status}</span>
+          <span class="bot-key">${escapeHtml(b.symbol)} <span class="${dirCls}">${escapeHtml(b.direction)}</span></span>
+          <span class="bot-status ${statusCls}">${escapeHtml(b.status)}</span>
         </div>
+        <div class="bot-settings">${renderBotSettingsLine(b)}</div>
         <div class="bot-line">
-          <span class="bot-meta">Цикл: ${b.cycle_id || 0}</span>
+          <span class="bot-meta">Цикл: ${b.cycle_id || 0}${posStr}</span>
           <div class="bot-btns" onclick="event.stopPropagation()">
             <button type="button" class="bot-btn btn-green" onclick="botStart('${b.key}')">▶</button>
             <button type="button" class="bot-btn btn-gray" onclick="botPause('${b.key}')">⏸</button>
@@ -416,6 +496,14 @@ async function refreshState() {
     document.getElementById('accStatus').innerText = data.status;
     document.getElementById('accCycle').innerText = data.cycle_id;
 
+    // Синхронізація панелі налаштувань при зміні активного бота
+    const activeKeyNow = data.active_key || null;
+    if (window._lastActiveKey !== activeKeyNow) {
+      window._lastActiveKey = activeKeyNow;
+      applyActiveBotHeader(data.key, data.symbol, data.direction);
+      applySettingsToForm(data.settings || {});
+    }
+
     renderBotList(data.bots || [], data.active_key || null, !!data.loading);
 
     const sb = document.getElementById('statsBox');
@@ -424,7 +512,7 @@ async function refreshState() {
       const per = st.per_symbol || {};
       let perHtml = '';
       for (const [k, v] of Object.entries(per)) {
-        perHtml += '<div>' + k + ': ' + (v.cycles || 0) + ' цикл., ' + (v.wins || 0) + ' перем., PnL ' + (v.pnl || 0) + '$</div>';
+        perHtml += '<div>' + escapeHtml(k) + ': ' + (v.cycles || 0) + ' цикл., ' + (v.wins || 0) + ' перем., PnL ' + (v.pnl || 0) + '$</div>';
       }
       sb.innerHTML = `
         <div class="stat-box"><div class="stat-lbl">Усього циклів</div><div class="stat-val">${st.total_cycles || 0}</div></div>
@@ -445,8 +533,8 @@ async function refreshState() {
         hb.innerHTML = hist.slice().reverse().map(h => `
           <tr>
             <td>${h.cycle_id}</td>
-            <td>${h.symbol || ''}</td>
-            <td>${h.direction || ''}</td>
+            <td>${escapeHtml(h.symbol || '')}</td>
+            <td>${escapeHtml(h.direction || '')}</td>
             <td>${h.p1}</td>
             <td>${h.avg_price}</td>
             <td>${h.tp}</td>
@@ -454,8 +542,8 @@ async function refreshState() {
             <td>${h.filled_safety}</td>
             <td style="color:${(h.pnl || 0) >= 0 ? '#089981' : '#f23645'};">${(h.pnl >= 0 ? '+' : '')}${h.pnl}</td>
             <td style="color:${(h.pnl || 0) >= 0 ? '#089981' : '#f23645'};">${(h.pnl >= 0 ? '+' : '')}${h.pnl_pct}%</td>
-            <td>${h.reason}</td>
-            <td>${h.time}</td>
+            <td>${escapeHtml(h.reason || '')}</td>
+            <td>${escapeHtml(h.time || '')}</td>
           </tr>
         `).join('');
       }
@@ -471,6 +559,7 @@ async function forceReloadState() {
   try {
     await apiFetch(GRID_BASE + '/api/state?force=1');
   } catch (e) {}
+  window._lastActiveKey = undefined;
   await refreshState();
   loadChart();
 }
@@ -592,6 +681,7 @@ async function saveSettings() {
     alert('Помилка: ' + (data.error || 'невідома'));
     return;
   }
+  window._lastActiveKey = undefined;
   refreshState();
   loadChart();
 }
