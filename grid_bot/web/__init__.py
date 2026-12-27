@@ -1,17 +1,8 @@
 """
 grid_bot/web/__init__.py — повний рендер сторінки Grid Bot.
 
-render_grid_bot_page(state) → HTML з усіма блоками і JS:
-- блоки: account_bar, settings_panel, bots_panel, chart_panel,
-  history_panel, logs_panel
-- JS: опитування /grid_bot/api/state, lightweight-charts, кнопки управління,
-  рендер списку ботів з налаштуваннями, синхронізація панелі налаштувань
-  при зміні активного бота, статистика, історія, логи.
-
-Зміни v1.01:
-- Картка кожного бота показує його поточні налаштування (плече/маржа/ризик/...).
-- Панель «Налаштування» автоматично підтягує налаштування активного бота
-  через /api/state (виправляє «Активний бот: —» і старі дефолтні значення).
+v1.02: новий drawChart — кольорові лінії за станом safety (filled/active/pending),
+       маркери на свічках (вхід, safety-fills, останнє закриття TP/SL).
 """
 
 from grid_bot.web.account_bar import render_block_account
@@ -281,6 +272,22 @@ function clearPriceLines() {
   priceLines = [];
 }
 
+function snapTimeToCandles(ts, candles) {
+  if (!candles || !candles.length || !ts) return ts;
+  const t = Number(ts);
+  let lo = 0, hi = candles.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].time < t) lo = mid + 1;
+    else hi = mid;
+  }
+  const after = candles[lo];
+  const before = lo > 0 ? candles[lo - 1] : null;
+  if (!before) return after.time;
+  if (Math.abs(after.time - t) < Math.abs(t - before.time)) return after.time;
+  return before.time;
+}
+
 function drawChart(data) {
   const candles = data.candles || [];
   const container = document.getElementById('chart');
@@ -302,46 +309,154 @@ function drawChart(data) {
   clearPriceLines();
 
   const c = data.cycle || {};
-  const lines = [];
-  if (c.p1) lines.push({ price: c.p1, color: "#ffffff", title: "P1", lineStyle: 2 });
-
-  const activeSet = new Set(c.active_safety_indices || []);
+  const dir = data.direction || "SHORT";
   const filledSet = new Set(c.filled_safety || []);
-  (c.safety_levels || []).forEach((lv, i) => {
-    let color = "rgba(245,158,11,0.35)";
-    if (filledSet.has(i)) color = "#8c93a3";
-    else if (activeSet.has(i)) color = "#f59e0b";
-    lines.push({ price: lv, color: color, title: "S" + (i + 1), lineStyle: 2 });
+  const activeSet = new Set(c.active_safety_indices || []);
+  const entryPrice = Number(c.entry_price || c.p1 || 0);
+  const entryTs = Number(c.entry_ts || 0);
+  const avgPrice = Number(c.avg_price || 0);
+  const safetyLevels = c.safety_levels || [];
+  const safetyQtys = c.safety_qtys || [];
+  const safetyFills = c.safety_fills || [];
+  const safetyFillsByI = {};
+  safetyFills.forEach(sf => {
+    if (sf && sf.i !== undefined && sf.i !== null) {
+      safetyFillsByI[Number(sf.i)] = sf;
+    }
   });
 
-  if (c.avg_price) lines.push({ price: c.avg_price, color: "#3b82f6", title: "Avg", lineStyle: 0 });
-  if (c.tp) lines.push({ price: c.tp, color: "#089981", title: "TP", lineStyle: 2 });
-  if (c.sl) lines.push({ price: c.sl, color: "#f23645", title: "SL", lineStyle: 2 });
+  const lines = [];
 
-  lines.forEach(l => {
-    const pl = candleSeries.createPriceLine({
-      price: l.price,
-      color: l.color,
-      lineWidth: 1,
-      lineStyle: l.lineStyle,
+  // Вхід
+  if (entryPrice > 0) {
+    lines.push({
+      price: entryPrice,
+      color: "#3b82f6",
+      lineWidth: 2,
+      lineStyle: 0,
       axisLabelVisible: true,
-      title: l.title
+      title: "ВХІД"
     });
-    priceLines.push(pl);
+  }
+
+  // Середня (якщо != входу)
+  if (avgPrice > 0 && Math.abs(avgPrice - entryPrice) > 1e-6) {
+    lines.push({
+      price: avgPrice,
+      color: "#06b6d4",
+      lineWidth: 2,
+      lineStyle: 0,
+      axisLabelVisible: true,
+      title: "Середня"
+    });
+  }
+
+  // Safety (три стани)
+  safetyLevels.forEach((lv, i) => {
+    const qty = safetyQtys[i] !== undefined ? safetyQtys[i] : "";
+    let color, style, width, title;
+    if (filledSet.has(i)) {
+      color = "#8c93a3";
+      style = 2;
+      width = 1;
+      title = "S" + (i + 1) + " ✓" + (qty !== "" ? " " + qty : "");
+    } else if (activeSet.has(i)) {
+      color = "#f59e0b";
+      style = 0;
+      width = 2;
+      title = "S" + (i + 1) + (qty !== "" ? " " + qty : "");
+    } else {
+      color = "rgba(245,158,11,0.4)";
+      style = 2;
+      width = 1;
+      title = "S" + (i + 1) + (qty !== "" ? " " + qty : "");
+    }
+    lines.push({
+      price: lv,
+      color: color,
+      lineWidth: width,
+      lineStyle: style,
+      axisLabelVisible: true,
+      title: title
+    });
   });
 
+  // TP / SL
+  if (c.tp) lines.push({ price: c.tp, color: "#089981", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "TP" });
+  if (c.sl) lines.push({ price: c.sl, color: "#f23645", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "SL" });
+
+  // Live
   const live = data.current_price;
   if (live) {
-    const pl = candleSeries.createPriceLine({
+    lines.push({
       price: live,
-      color: "#ffffff",
+      color: "rgba(255,255,255,0.7)",
       lineWidth: 1,
-      lineStyle: 0,
+      lineStyle: 2,
       axisLabelVisible: true,
       title: "Live"
     });
-    priceLines.push(pl);
   }
+
+  lines.forEach(l => {
+    const pl = candleSeries.createPriceLine(l);
+    priceLines.push(pl);
+  });
+
+  // === Маркери ===
+  const markers = [];
+  const dirPosition = dir === "LONG" ? "belowBar" : "aboveBar";
+  const dirShape = dir === "LONG" ? "arrowUp" : "arrowDown";
+
+  if (entryTs > 0 && entryPrice > 0) {
+    markers.push({
+      time: snapTimeToCandles(entryTs, candles),
+      position: dirPosition,
+      color: "#3b82f6",
+      shape: dirShape,
+      text: "ВХІД " + Number(entryPrice).toFixed(4)
+    });
+  }
+
+  filledSet.forEach(i => {
+    const lv = safetyLevels[i];
+    if (lv === undefined) return;
+    const sf = safetyFillsByI[i];
+    let ts = (sf && sf.ts && Number(sf.ts) > 0) ? Number(sf.ts) : entryTs;
+    if (!ts) return;
+    markers.push({
+      time: snapTimeToCandles(ts, candles),
+      position: dirPosition,
+      color: "#f59e0b",
+      shape: "circle",
+      text: "S" + (i + 1) + " @ " + Number(lv).toFixed(4)
+    });
+  });
+
+  // Останнє закриття (TP/SL) з history
+  const le = data.last_exit;
+  if (le && le.ts && le.price) {
+    const isTP = String(le.reason || "").toUpperCase() === "TP";
+    markers.push({
+      time: snapTimeToCandles(Number(le.ts), candles),
+      position: isTP ? "aboveBar" : "belowBar",
+      color: isTP ? "#089981" : "#f23645",
+      shape: isTP ? "arrowUp" : "arrowDown",
+      text: (le.reason || "") + (le.pnl !== null && le.pnl !== undefined ? " " + (le.pnl >= 0 ? "+" : "") + le.pnl + "$" : "")
+    });
+  }
+
+  // Сортування + дедуплікація
+  markers.sort((a, b) => a.time - b.time);
+  const seenMk = new Set();
+  const uniqMarkers = [];
+  markers.forEach(m => {
+    const key = m.time + "|" + m.text;
+    if (seenMk.has(key)) return;
+    seenMk.add(key);
+    uniqMarkers.push(m);
+  });
+  candleSeries.setMarkers(uniqMarkers);
 
   chart.timeScale().fitContent();
 
@@ -496,7 +611,6 @@ async function refreshState() {
     document.getElementById('accStatus').innerText = data.status;
     document.getElementById('accCycle').innerText = data.cycle_id;
 
-    // Синхронізація панелі налаштувань при зміні активного бота
     const activeKeyNow = data.active_key || null;
     if (window._lastActiveKey !== activeKeyNow) {
       window._lastActiveKey = activeKeyNow;
