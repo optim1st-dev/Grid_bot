@@ -1,18 +1,8 @@
 """
 grid_bot/routes.py — HTTP API + рендер сторінки Grid Bot.
 
-Blueprint /grid_bot.
-
-Містить:
-- хуки before_request (_ensure_started) і after_request (no-cache headers)
-- хелпери _get_pub, _fetch_klines, _fetch_klines_cached
-- _auto_active_key, _ensure_compat_fields, _resolve_key, _bot_summary
-- ендпоінти /, /api/ping, /api/logs, /api/state, /api/chart_data,
-  /api/settings, /api/start, /api/pause, /api/stop, /api/close_reset,
-  /api/bot/list, /api/bot/create, /api/bot/select, /api/bot/delete, /api/diag
-
-_bot_summary тепер віддає також settings (щоб UI показував налаштування кожного бота).
-/api/state віддає settings для активного бота.
+v1.02: /api/chart_data віддає entry_ts, entry_price, safety_fills, safety_qtys,
+       а також last_exit (для маркера останнього TP/SL з історії).
 """
 
 import time
@@ -40,7 +30,6 @@ _KLINES_TTL = 10
 
 @bp.after_request
 def _add_no_cache_headers(resp):
-    """Заборона кешу браузера для всіх /grid_bot/* відповідей."""
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     resp.headers["Pragma"] = "no-cache"
     resp.headers["Expires"] = "0"
@@ -49,12 +38,10 @@ def _add_no_cache_headers(resp):
 
 @bp.before_request
 def _on_before_request():
-    """Запуск engine перед будь-яким запитом до /grid_bot/*."""
     _ensure_started()
 
 
 def _get_pub():
-    """Публічний pybit-клієнт (для kline)."""
     global _pub_client
     if _pub_client is None:
         _pub_client = HTTP(testnet=False)
@@ -62,7 +49,6 @@ def _get_pub():
 
 
 def _fetch_klines(symbol, interval, limit=300):
-    """Тягне kline з біржі. Повертає список свічок."""
     try:
         with _pub_lock:
             r = _get_pub().get_kline(
@@ -85,7 +71,6 @@ def _fetch_klines(symbol, interval, limit=300):
 
 
 def _fetch_klines_cached(symbol, interval, limit=300):
-    """Те саме з кешем 10 с."""
     key = (symbol, interval, limit)
     now = time.time()
     cached = _KLINES_CACHE.get(key)
@@ -97,7 +82,6 @@ def _fetch_klines_cached(symbol, interval, limit=300):
 
 
 def _ensure_started():
-    """Запуск engine + app.ensure_loop_running (обидва ідемпотентні)."""
     try:
         engine.ensure_engine_started()
     except Exception as e:
@@ -110,7 +94,6 @@ def _ensure_started():
 
 
 def _auto_active_key():
-    """Якщо active_key порожній і є інстанси — підставити перший."""
     if not grid_state.get("active_key") and grid_state.get("instances"):
         first_key = next(iter(grid_state["instances"]))
         grid_state["active_key"] = first_key
@@ -121,9 +104,6 @@ def _auto_active_key():
 
 
 def _ensure_compat_fields():
-    """
-    Підставляє поля активного інстансу в grid_state (для сумісності з web-шаблонами).
-    """
     _auto_active_key()
     k = grid_state.get("active_key")
     if not k or k not in grid_state["instances"]:
@@ -148,7 +128,6 @@ def _ensure_compat_fields():
 
 
 def _resolve_key(req):
-    """Визначити ключ: з ?key= → active_key → перший → None."""
     k = req.args.get("key") or ""
     k = k.strip().upper()
     if k and k in grid_state["instances"]:
@@ -162,7 +141,6 @@ def _resolve_key(req):
 
 
 def _resolve_key_payload(payload):
-    """Те саме, але з JSON-тіла."""
     k = (payload.get("key") or "").strip().upper()
     if k and k in grid_state["instances"]:
         return k
@@ -175,10 +153,6 @@ def _resolve_key_payload(payload):
 
 
 def _bot_summary(key, inst):
-    """
-    Короткий опис бота для списку.
-    Включає settings (щоб UI показував налаштування кожного бота).
-    """
     pos_cache = inst.get("position_cache")
     if pos_cache is None:
         pos_cache = (grid_state.get("positions_cache") or {}).get(key)
@@ -198,23 +172,17 @@ def _bot_summary(key, inst):
 
 @bp.route("/")
 def index():
-    """GET / — сторінка Grid Bot."""
     _ensure_compat_fields()
     return render_grid_bot_page(grid_state)
 
 
 @bp.route("/api/ping")
 def api_ping():
-    """GET /api/ping — health-check для cron-job.org."""
     return jsonify({"ok": True, "ts": int(time.time())})
 
 
 @bp.route("/api/logs")
 def api_logs():
-    """
-    GET /api/logs — журнал (JSON або ?format=text).
-    ?limit=N — обмежити кількість записів.
-    """
     try:
         limit = int(request.args.get("limit", "300"))
     except Exception:
@@ -238,10 +206,6 @@ def api_logs():
 
 @bp.route("/api/state")
 def api_state():
-    """
-    GET /api/state — повний стан для UI.
-    ?force=1 — перечитати з Диска (clear_cache + recover_all у фоні).
-    """
     try:
         _auto_active_key()
         force_reload = (request.args.get("force") or "") not in ("", "0", "false", "no")
@@ -297,6 +261,8 @@ def api_state():
                 "avg_price": c.get("avg_price", 0),
                 "tp": c.get("tp", 0),
                 "sl": c.get("sl", 0),
+                "entry_ts": c.get("entry_ts", 0),
+                "entry_price": c.get("entry_price", 0),
             } if inst else {},
             "history": history[-50:],
             "stats": stats,
@@ -313,7 +279,7 @@ def api_state():
 @bp.route("/api/chart_data")
 def api_chart_data():
     """
-    GET /api/chart_data — kline + рівні циклу для графіка.
+    GET /api/chart_data — kline + рівні циклу + маркери для графіка.
     ?tf=15 (1/5/15/60/240) &limit=300
     """
     try:
@@ -341,6 +307,24 @@ def api_chart_data():
 
         c = inst["cycle"] if inst else {}
 
+        # v1.02: last_exit з history (останнє закриття TP/SL для цього key)
+        last_exit = None
+        try:
+            hist = grid_state.get("history") or []
+            for rec in reversed(hist):
+                if rec.get("key") == k and rec.get("exit_ts"):
+                    last_exit = {
+                        "ts": int(rec["exit_ts"]),
+                        "price": float(rec.get("exit_price") or 0),
+                        "reason": rec.get("exit_reason") or rec.get("reason") or "",
+                        "pnl": rec.get("pnl"),
+                        "pnl_pct": rec.get("pnl_pct"),
+                        "cycle_id": rec.get("cycle_id"),
+                    }
+                    break
+        except Exception:
+            pass
+
         return jsonify({
             "key": k,
             "symbol": sym,
@@ -350,13 +334,19 @@ def api_chart_data():
             "current_price": live,
             "cycle": {
                 "p1": c.get("p1", 0),
-                "safety_levels": c.get("safety_levels", []),
-                "active_safety_indices": c.get("active_safety_indices", []),
-                "filled_safety": c.get("filled_safety", []),
+                "base_qty": c.get("base_qty", 0),
+                "safety_levels": c.get("safety_levels") or [],
+                "safety_qtys": c.get("safety_qtys") or [],
+                "active_safety_indices": c.get("active_safety_indices") or [],
+                "filled_safety": c.get("filled_safety") or [],
                 "avg_price": c.get("avg_price", 0),
                 "tp": c.get("tp", 0),
                 "sl": c.get("sl", 0),
+                "entry_ts": c.get("entry_ts", 0),
+                "entry_price": c.get("entry_price", 0),
+                "safety_fills": c.get("safety_fills") or [],
             },
+            "last_exit": last_exit,
         })
     except Exception as e:
         tb = traceback.format_exc()
@@ -366,7 +356,6 @@ def api_chart_data():
 
 @bp.route("/api/settings", methods=["POST"])
 def api_settings():
-    """POST /api/settings — оновити налаштування активного (або вказаного) бота."""
     data = request.get_json(silent=True) or {}
     k = _resolve_key_payload(data)
     if not k:
@@ -405,7 +394,6 @@ def api_settings():
 
 @bp.route("/api/start", methods=["POST"])
 def api_start():
-    """POST /api/start — старт/зняти паузу."""
     k = _resolve_key(request)
     if not k:
         return jsonify({"ok": False, "error": "немає активного інстансу"}), 400
@@ -415,7 +403,6 @@ def api_start():
 
 @bp.route("/api/pause", methods=["POST"])
 def api_pause():
-    """POST /api/pause — пауза."""
     k = _resolve_key(request)
     if k:
         engine.pause_instance(k)
@@ -424,7 +411,6 @@ def api_pause():
 
 @bp.route("/api/stop", methods=["POST"])
 def api_stop():
-    """POST /api/stop — повний стоп."""
     k = _resolve_key(request)
     if k:
         engine.stop_instance(k)
@@ -433,7 +419,6 @@ def api_stop():
 
 @bp.route("/api/close_reset", methods=["POST"])
 def api_close_reset():
-    """POST /api/close_reset — закрити позицію + скинути цикл."""
     k = _resolve_key(request)
     if k:
         cycle.close_first(k)
@@ -442,7 +427,6 @@ def api_close_reset():
 
 @bp.route("/api/bot/list")
 def api_bot_list():
-    """GET /api/bot/list — список усіх ботів + max_active."""
     _auto_active_key()
     return jsonify({
         "bots": [_bot_summary(k, i) for k, i in list(grid_state["instances"].items())],
@@ -454,7 +438,6 @@ def api_bot_list():
 
 @bp.route("/api/bot/create", methods=["POST"])
 def api_bot_create():
-    """POST /api/bot/create — створити бота {symbol, direction}."""
     data = request.get_json(silent=True) or {}
     symbol = (data.get("symbol") or "").strip().upper()
     direction = (data.get("direction") or "").strip().upper()
@@ -467,7 +450,6 @@ def api_bot_create():
 
 @bp.route("/api/bot/select", methods=["POST"])
 def api_bot_select():
-    """POST /api/bot/select — вибрати активного {key}."""
     data = request.get_json(silent=True) or {}
     k = (data.get("key") or "").strip().upper()
     ok = engine.set_active(k)
@@ -476,7 +458,6 @@ def api_bot_select():
 
 @bp.route("/api/bot/delete", methods=["POST"])
 def api_bot_delete():
-    """POST /api/bot/delete — видалити бота (тільки якщо IDLE)."""
     data = request.get_json(silent=True) or {}
     k = (data.get("key") or "").strip().upper()
     ok = engine.delete_instance(k)
@@ -485,10 +466,6 @@ def api_bot_delete():
 
 @bp.route("/api/diag")
 def api_diag():
-    """
-    GET /api/diag — діагностика Grid Bot.
-    Без bot_state (використовує власні account_state і connection_state).
-    """
     google_err = None
     try:
         from core.google_drive import get_last_error
