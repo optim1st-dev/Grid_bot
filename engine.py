@@ -415,4 +415,17 @@ def engine_loop():
             grid_state["last_update"] = time.strftime("%H:%M:%S")
         except Exception as e:
             add_grid_log(f"Помилка двигуна: {e}", "error")
-       
+        time.sleep(grid_state.get("poll_interval", 2))
+
+
+def ensure_engine_started():
+    """Ідемпотентний запуск engine_loop."""
+    grid_state.setdefault("stats", {})
+    grid_state.setdefault("history", [])
+    grid_state.setdefault("positions_cache", {})
+    grid_state.setdefault("last_prices", {})
+    if not grid_state["loop_started"]:
+        grid_state["loop_started"] = True
+        grid_state["running"] = True
+        t = threading.Thread(target=engine_loop, daemon=True)
+        t.start()
