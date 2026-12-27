@@ -6,13 +6,9 @@ grid_bot/exchange.py — усі виклики Bybit API для Grid Bot.
 - «тихе» ігнорування відомих кодів помилок (110043, 10016, 34040)
 - логування помилок у grid_state["logs"] через add_grid_log
 
-Містить:
-- set_leverage, set_margin_mode
-- get_instruments_info, get_ticker_price
-- get_position (з fallback), get_positions_all
-- get_open_orders, get_executions, get_closed_pnl
-- place_market_order, place_limit_order
-- cancel_all_orders, set_trading_stop
+Виправлено: get_executions більше не відкидає виконання, у яких
+Bybit не повернув positionIdx (або повернув 0). Це критично для sync
+entry_ts і визначення причини закриття (TP/SL).
 """
 
 from core.bybit_client import execute_with_retry
@@ -21,24 +17,18 @@ from grid_bot.calc import format_step
 
 
 def _fmt_qty(qty, key=""):
-    """Форматує qty згідно з qty_step інстансу."""
     inst = grid_state["instances"].get((key or "").strip().upper())
     step = inst["qty_step"] if inst else 0.001
     return format_step(qty, step)
 
 
 def _fmt_price(price, key=""):
-    """Форматує ціну згідно з tick_size інстансу."""
     inst = grid_state["instances"].get((key or "").strip().upper())
     tick = inst["tick_size"] if inst else 0.0001
     return format_step(price, tick)
 
 
 def _is_known_ok(err_msg, codes):
-    """
-    True, якщо повідомлення про помилку містить один з кодів
-    або 'not modified'. Використовується для «тихого» ігнорування.
-    """
     m = (err_msg or "").lower()
     for c in codes:
         if str(c) in m:
@@ -49,10 +39,6 @@ def _is_known_ok(err_msg, codes):
 
 
 def set_leverage(symbol, leverage, key=""):
-    """
-    Встановлює плече. max_retries=1.
-    Ігнорує 110043 (leverage not modified).
-    """
     try:
         execute_with_retry(
             f"grid_set_leverage_{symbol}",
@@ -73,10 +59,6 @@ def set_leverage(symbol, leverage, key=""):
 
 
 def set_margin_mode(symbol, mode="CROSS", key=""):
-    """
-    Встановлює режим маржі. max_retries=1.
-    Ігнорує 10016 (margin server error).
-    """
     try:
         execute_with_retry(
             f"grid_set_margin_{symbol}",
@@ -100,7 +82,6 @@ def set_margin_mode(symbol, mode="CROSS", key=""):
 
 
 def get_instruments_info(symbol, key=""):
-    """Повертає {tick_size, qty_step, min_qty} для символу."""
     try:
         resp = execute_with_retry(
             f"grid_instruments_{symbol}",
@@ -123,7 +104,6 @@ def get_instruments_info(symbol, key=""):
 
 
 def get_ticker_price(symbol, key=""):
-    """Повертає float останньої ціни (lastPrice) або 0.0."""
     try:
         resp = execute_with_retry(
             f"grid_ticker_{symbol}",
@@ -138,12 +118,6 @@ def get_ticker_price(symbol, key=""):
 
 
 def get_position(symbol, position_idx=None, key=""):
-    """
-    Повертає позицію по символу.
-    - Якщо position_idx вказано — шукає точний.
-    - Якщо точного немає і позиція одна — повертає її (fallback).
-    - Якщо позицій немає — повертає None.
-    """
     try:
         resp = execute_with_retry(
             f"grid_position_{symbol}",
@@ -172,7 +146,6 @@ def get_position(symbol, position_idx=None, key=""):
 
 
 def get_positions_all(key=""):
-    """Повертає всі відкриті позиції USDT."""
     try:
         resp = execute_with_retry(
             "grid_positions_all",
@@ -185,10 +158,6 @@ def get_positions_all(key=""):
 
 
 def get_open_orders(symbol, position_idx=None, key=""):
-    """
-    Повертає відкриті ордери (включно з Untriggered).
-    Опційно фільтрує по positionIdx.
-    """
     try:
         resp = execute_with_retry(
             f"grid_orders_{symbol}",
@@ -196,7 +165,17 @@ def get_open_orders(symbol, position_idx=None, key=""):
         )
         items = resp.get("result", {}).get("list", [])
         if position_idx is not None:
-            items = [it for it in items if int(it.get("positionIdx") or 0) == int(position_idx)]
+            pid = int(position_idx)
+            filtered = []
+            for it in items:
+                raw = it.get("positionIdx")
+                try:
+                    pval = int(raw) if raw not in (None, "") else 0
+                except Exception:
+                    pval = 0
+                if pval == 0 or pval == pid:
+                    filtered.append(it)
+            items = filtered
         return items
     except Exception as e:
         add_grid_log(f"Помилка get_open_orders {symbol}: {e}", "api", key)
@@ -204,7 +183,11 @@ def get_open_orders(symbol, position_idx=None, key=""):
 
 
 def get_executions(symbol, limit=100, position_idx=None, key=""):
-    """Повертає історію виконань (опційно фільтровану по positionIdx)."""
+    """
+    Повертає історію виконань.
+    Фільтр по positionIdx — «м'який»: виконання з positionIdx 0/порожнім
+    не відкидаються (Bybit demo часто не повертає positionIdx у executions).
+    """
     try:
         resp = execute_with_retry(
             f"grid_exec_{symbol}",
@@ -212,7 +195,17 @@ def get_executions(symbol, limit=100, position_idx=None, key=""):
         )
         items = resp.get("result", {}).get("list", [])
         if position_idx is not None:
-            items = [it for it in items if int(it.get("positionIdx") or 0) == int(position_idx)]
+            pid = int(position_idx)
+            filtered = []
+            for it in items:
+                raw = it.get("positionIdx")
+                try:
+                    pval = int(raw) if raw not in (None, "") else 0
+                except Exception:
+                    pval = 0
+                if pval == 0 or pval == pid:
+                    filtered.append(it)
+            items = filtered
         return items
     except Exception as e:
         add_grid_log(f"Помилка get_executions {symbol}: {e}", "api", key)
@@ -220,7 +213,6 @@ def get_executions(symbol, limit=100, position_idx=None, key=""):
 
 
 def get_closed_pnl(symbol, limit=50, key=""):
-    """Повертає список записів get_closed_pnl (Bybit v5)."""
     try:
         resp = execute_with_retry(
             f"grid_closed_pnl_{symbol}",
@@ -233,7 +225,6 @@ def get_closed_pnl(symbol, limit=50, key=""):
 
 
 def place_market_order(symbol, side, qty, reduce_only=False, position_idx=2, key=""):
-    """Ринковий ордер. Повертає orderId або None."""
     try:
         res = execute_with_retry(
             f"grid_market_{symbol}",
@@ -256,7 +247,6 @@ def place_market_order(symbol, side, qty, reduce_only=False, position_idx=2, key
 
 
 def place_limit_order(symbol, side, qty, price, position_idx=2, key=""):
-    """Лімітний ордер (GTC). Повертає orderId або None."""
     try:
         res = execute_with_retry(
             f"grid_limit_{symbol}",
@@ -280,7 +270,6 @@ def place_limit_order(symbol, side, qty, price, position_idx=2, key=""):
 
 
 def cancel_all_orders(symbol, key=""):
-    """Скасовує всі ордери символу."""
     try:
         execute_with_retry(
             f"grid_cancel_all_{symbol}",
@@ -293,10 +282,6 @@ def cancel_all_orders(symbol, key=""):
 
 
 def set_trading_stop(symbol, sl=None, tp=None, position_idx=2, key=""):
-    """
-    Встановлює SL/TP на позицію. max_retries=1.
-    Ігнорує 34040 (trading stop not modified).
-    """
     kwargs = {
         "category": "linear",
         "symbol": symbol,
