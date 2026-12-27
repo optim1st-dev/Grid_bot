@@ -270,7 +270,8 @@ def build_grid_after_base(key, inst):
     2. Перевірити/перерахувати safety-напрямок.
     3. Виставити safety-ліміти.
     4. Встановити SL/TP на позицію.
-    5. Статус RUNNING.
+    5. Записати в лог ПОВНИЙ ПЛАН ЦИКЛУ (Base, S1..Sn з qty, TP, SL).
+    6. Статус RUNNING.
     """
     s = inst["settings"]
     c = inst["cycle"]
@@ -291,6 +292,17 @@ def build_grid_after_base(key, inst):
     exchange.set_trading_stop(
         sym, sl=c["sl"] if c["sl"] else None, tp=c["tp"], position_idx=pidx, key=key
     )
+
+    # Повний план циклу в лог (для людини і для AI)
+    plan_lines = [f"ПЛАН ЦИКЛУ #{inst['cycle_id']} ({d} {sym}):"]
+    plan_lines.append(f"  Base: {c.get('base_qty', 0)} @ {float(c.get('p1', 0)):.4f}")
+    _sl_plan = c.get("safety_levels") or []
+    _sq_plan = c.get("safety_qtys") or []
+    for _i, _lvl in enumerate(_sl_plan):
+        _q = _sq_plan[_i] if _i < len(_sq_plan) else 0
+        plan_lines.append(f"  S{_i + 1}: {_q} @ {float(_lvl):.4f}")
+    plan_lines.append(f"  TP: {float(c.get('tp', 0) or 0):.4f}, SL: {float(c.get('sl', 0) or 0):.4f}")
+    add_grid_log("\n".join(plan_lines), "cycle", key)
 
     inst["status"] = "RUNNING"
     add_grid_log(
