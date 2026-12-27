@@ -1,11 +1,11 @@
 """
 grid_bot/cycle.py — життєвий цикл одного інстансу Grid Bot.
 
-v1.04:
-- виправлено фейковий entry_ts (більше не ставимо now(), якщо не знаємо)
-- sync_timestamps_from_execs(): реальні execTime/execPrice з Bybit get_executions
-  для входу, safety-заповнень і виходу
-- snap на свічку floor + фільтр поза діапазоном (у JS)
+- sync_timestamps_from_execs: тягне реальні execTime/execPrice з Bybit
+  (без фільтра positionIdx, щоб не втратити виконання в demo).
+- build_grid_after_base більше не ставить фейковий now(): якщо sync не
+  знайшов exec — лишає як є, щоб не затирати.
+- лог при синхронізації entry_ts.
 """
 
 import time
@@ -110,18 +110,20 @@ def _find_base_exec(execs, c, inst):
 def sync_timestamps_from_execs(key, inst):
     """
     Синхронізує entry_ts / entry_price / safety_fills з реальних executions Bybit.
-    Викликається в build_grid_after_base (включно з recovery), щоб виправити
-    старі цикли без entry_ts (або з фейковим now()).
+    Викликається в build_grid_after_base і recovery.
     """
     c = inst["cycle"]
     sym = inst["symbol"]
-    pidx = _pidx(inst)
+    # position_idx=None — беремо всі виконання по символу, щоб demo не втратив їх через порожній positionIdx
     try:
-        execs = exchange.get_executions(sym, limit=100, position_idx=pidx, key=key)
+        execs = exchange.get_executions(sym, limit=100, position_idx=None, key=key)
     except Exception:
         return
     if not execs:
         return
+
+    old_ts = c.get("entry_ts", 0)
+    old_price = c.get("entry_price", 0)
 
     base_ex = _find_base_exec(execs, c, inst)
     if base_ex:
@@ -131,6 +133,12 @@ def sync_timestamps_from_execs(key, inst):
             c["entry_ts"] = et
         if ep > 0:
             c["entry_price"] = ep
+        if et > 0 and (et != old_ts or abs(ep - old_price) > 1e-9):
+            add_grid_log(
+                f"[{key}] Синхронізовано вхід з біржі: {et} @ {ep:.4f} "
+                f"(було {old_ts} @ {old_price:.4f})",
+                "recovery", key
+            )
 
     filled = list(c.get("filled_safety") or [])
     if filled:
@@ -140,6 +148,7 @@ def sync_timestamps_from_execs(key, inst):
         ids = c.get("safety_order_ids") or []
         existing_sf = {sf.get("i"): sf for sf in (c.get("safety_fills") or []) if isinstance(sf, dict)}
         new_sf_map = dict(existing_sf)
+        changed_sf = False
 
         for i in filled:
             cur = new_sf_map.get(i)
@@ -173,8 +182,14 @@ def sync_timestamps_from_execs(key, inst):
                     "price": float(match.get("execPrice", lv) or lv),
                     "qty": float(match.get("execQty", q) or q),
                 }
+                changed_sf = True
 
-        c["safety_fills"] = [new_sf_map[k] for k in sorted(new_sf_map.keys())]
+        if changed_sf:
+            c["safety_fills"] = [new_sf_map[k] for k in sorted(new_sf_map.keys())]
+            add_grid_log(
+                f"[{key}] Синхронізовано safety_fills: {c['safety_fills']}",
+                "recovery", key
+            )
 
 
 def start_new_cycle_for(key, inst):
@@ -257,7 +272,7 @@ def start_new_cycle_for(key, inst):
         entry_ts_init = int(time.time())
         entry_price_init = p1
         try:
-            execs0 = exchange.get_executions(sym, limit=10, position_idx=pidx, key=key)
+            execs0 = exchange.get_executions(sym, limit=10, position_idx=None, key=key)
             bex = None
             for ex in execs0:
                 if ex.get("orderId") == order_id:
@@ -350,7 +365,7 @@ def build_grid_after_base(key, inst):
         sym, sl=c["sl"] if c["sl"] else None, tp=c["tp"], position_idx=pidx, key=key
     )
 
-    # v1.04: синхронізувати реальні часи/ціни з executions (виправить старі цикли)
+    # синхронізувати реальні часи/ціни з executions (виправляє старі цикли)
     sync_timestamps_from_execs(key, inst)
 
     plan_lines = [f"ПЛАН ЦИКЛУ #{inst['cycle_id']} ({d} {sym}):"]
@@ -406,7 +421,7 @@ def check_position(key, inst):
                 sf_list = list(c.get("safety_fills") or [])
                 now_ts = int(time.time())
                 try:
-                    execs_sf = exchange.get_executions(sym, limit=50, position_idx=pidx, key=key)
+                    execs_sf = exchange.get_executions(sym, limit=50, position_idx=None, key=key)
                 except Exception:
                     execs_sf = []
                 base_side_sf = _base_side(inst)
@@ -478,11 +493,10 @@ def check_base_fill(key, inst):
         if not c.get("safety_levels"):
             safety.recalc_safety_levels(inst, key)
 
-        # v1.04: реальний час/ціна базового виконання
         et_new = 0
         ep_new = 0.0
         try:
-            execs_bf = exchange.get_executions(sym, limit=30, position_idx=pidx, key=key)
+            execs_bf = exchange.get_executions(sym, limit=30, position_idx=None, key=key)
             bex = _find_base_exec(execs_bf, c, inst)
             if bex:
                 et_new = int(bex.get("execTime", 0)) // 1000
@@ -529,7 +543,7 @@ def check_base_fill(key, inst):
     if _find_base_open(orders, c, inst):
         return
 
-    execs = exchange.get_executions(sym, limit=30, position_idx=pidx, key=key)
+    execs = exchange.get_executions(sym, limit=30, position_idx=None, key=key)
     base_exec = _find_base_exec(execs, c, inst)
 
     if base_exec:
@@ -656,7 +670,6 @@ def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
         "cycle", key
     )
 
-    # v1.04: реальний час/ціна закриття з executions
     exit_ts = int(time.time())
     exit_price = float((c.get("tp") if not by_sl else c.get("sl")) or 0)
     try:
