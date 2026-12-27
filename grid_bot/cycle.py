@@ -1,8 +1,11 @@
 """
 grid_bot/cycle.py — життєвий цикл одного інстансу Grid Bot.
 
-v1.02: запис entry_ts, entry_price, safety_fills; exit_ts/exit_price/exit_reason
-       у history для маркерів на графіку.
+v1.04:
+- виправлено фейковий entry_ts (більше не ставимо now(), якщо не знаємо)
+- sync_timestamps_from_execs(): реальні execTime/execPrice з Bybit get_executions
+  для входу, safety-заповнень і виходу
+- snap на свічку floor + фільтр поза діапазоном (у JS)
 """
 
 import time
@@ -85,6 +88,11 @@ def _find_base_open(orders, c, inst):
 def _find_base_exec(execs, c, inst):
     base_side = _base_side(inst)
     bq = float(c.get("base_qty", 0))
+    base_oid = c.get("base_order_id")
+    if base_oid:
+        for ex in execs:
+            if ex.get("orderId") == base_oid:
+                return ex
     if bq <= 0:
         return None
     for ex in execs:
@@ -99,8 +107,77 @@ def _find_base_exec(execs, c, inst):
     return None
 
 
+def sync_timestamps_from_execs(key, inst):
+    """
+    Синхронізує entry_ts / entry_price / safety_fills з реальних executions Bybit.
+    Викликається в build_grid_after_base (включно з recovery), щоб виправити
+    старі цикли без entry_ts (або з фейковим now()).
+    """
+    c = inst["cycle"]
+    sym = inst["symbol"]
+    pidx = _pidx(inst)
+    try:
+        execs = exchange.get_executions(sym, limit=100, position_idx=pidx, key=key)
+    except Exception:
+        return
+    if not execs:
+        return
+
+    base_ex = _find_base_exec(execs, c, inst)
+    if base_ex:
+        et = int(base_ex.get("execTime", 0)) // 1000
+        ep = float(base_ex.get("execPrice", 0) or 0)
+        if et > 0:
+            c["entry_ts"] = et
+        if ep > 0:
+            c["entry_price"] = ep
+
+    filled = list(c.get("filled_safety") or [])
+    if filled:
+        base_side = _base_side(inst)
+        slv = c.get("safety_levels") or []
+        sq = c.get("safety_qtys") or []
+        ids = c.get("safety_order_ids") or []
+        existing_sf = {sf.get("i"): sf for sf in (c.get("safety_fills") or []) if isinstance(sf, dict)}
+        new_sf_map = dict(existing_sf)
+
+        for i in filled:
+            cur = new_sf_map.get(i)
+            if cur and cur.get("ts", 0) > 0:
+                continue
+            oid = ids[i] if i < len(ids) else None
+            lv = float(slv[i]) if i < len(slv) else 0
+            q = float(sq[i]) if i < len(sq) else 0
+            match = None
+            if oid:
+                for ex in execs:
+                    if ex.get("orderId") == oid:
+                        match = ex
+                        break
+            if not match and lv > 0 and q > 0:
+                for ex in execs:
+                    if ex.get("side") != base_side:
+                        continue
+                    try:
+                        ep = float(ex.get("execPrice", 0))
+                        eq = float(ex.get("execQty", 0))
+                        if abs(ep - lv) / max(lv, 1e-9) <= 0.002 and abs(eq - q) <= max(1e-6, q * 0.1):
+                            match = ex
+                            break
+                    except Exception:
+                        pass
+            if match:
+                new_sf_map[i] = {
+                    "i": i,
+                    "ts": int(match.get("execTime", 0)) // 1000,
+                    "price": float(match.get("execPrice", lv) or lv),
+                    "qty": float(match.get("execQty", q) or q),
+                }
+
+        c["safety_fills"] = [new_sf_map[k] for k in sorted(new_sf_map.keys())]
+
+
 def start_new_cycle_for(key, inst):
-    """Старт нового циклу для інстансу."""
     from grid_bot import engine
 
     s = inst["settings"]
@@ -157,6 +234,9 @@ def start_new_cycle_for(key, inst):
         "cycle", key
     )
 
+    entry_ts_init = 0
+    entry_price_init = 0.0
+
     if s["base_order_type"] == "Market":
         order_id = exchange.place_market_order(sym, base_side, base_qty, position_idx=pidx, key=key)
         if not order_id:
@@ -173,6 +253,30 @@ def start_new_cycle_for(key, inst):
         p1 = float(pos.get("avgPrice", p1))
         base_filled = True
         engine.cache_position(inst, key, pos)
+
+        entry_ts_init = int(time.time())
+        entry_price_init = p1
+        try:
+            execs0 = exchange.get_executions(sym, limit=10, position_idx=pidx, key=key)
+            bex = None
+            for ex in execs0:
+                if ex.get("orderId") == order_id:
+                    bex = ex
+                    break
+            if not bex:
+                for ex in execs0:
+                    if ex.get("side") == base_side:
+                        bex = ex
+                        break
+            if bex:
+                et0 = int(bex.get("execTime", 0)) // 1000
+                ep0 = float(bex.get("execPrice", 0) or 0)
+                if et0 > 0:
+                    entry_ts_init = et0
+                if ep0 > 0:
+                    entry_price_init = ep0
+        except Exception:
+            pass
     else:
         limit_price = s["base_limit_price"] if s["base_limit_price"] > 0 else p1
         limit_price = calc.round_price(limit_price, inst["tick_size"])
@@ -191,7 +295,6 @@ def start_new_cycle_for(key, inst):
     grid_state.setdefault("last_prices", {})[sym] = p1
 
     inst["cycle_id"] = int(inst.get("cycle_id") or 0) + 1
-    now_ts = int(time.time())
     inst["cycle"] = {
         "cycle_id": inst["cycle_id"],
         "direction": d,
@@ -212,8 +315,8 @@ def start_new_cycle_for(key, inst):
         "paused": False,
         "wait_started": 0 if base_filled else time.time(),
         "started_at": time.time(),
-        "entry_ts": now_ts if base_filled else 0,
-        "entry_price": p1 if base_filled else 0.0,
+        "entry_ts": entry_ts_init if base_filled else 0,
+        "entry_price": entry_price_init if base_filled else 0.0,
         "safety_fills": [],
     }
 
@@ -227,7 +330,6 @@ def start_new_cycle_for(key, inst):
 
 
 def build_grid_after_base(key, inst):
-    """Виконується після заповнення базового ордера."""
     s = inst["settings"]
     c = inst["cycle"]
     sym = inst["symbol"]
@@ -248,12 +350,9 @@ def build_grid_after_base(key, inst):
         sym, sl=c["sl"] if c["sl"] else None, tp=c["tp"], position_idx=pidx, key=key
     )
 
-    # v1.02: якщо entry_ts ще не встановлено — встановити
-    if not c.get("entry_ts"):
-        c["entry_ts"] = int(time.time())
-        c["entry_price"] = float(c.get("p1") or c.get("avg_price") or 0)
+    # v1.04: синхронізувати реальні часи/ціни з executions (виправить старі цикли)
+    sync_timestamps_from_execs(key, inst)
 
-    # Повний план циклу в лог
     plan_lines = [f"ПЛАН ЦИКЛУ #{inst['cycle_id']} ({d} {sym}):"]
     plan_lines.append(f"  Base: {c.get('base_qty', 0)} @ {float(c.get('p1', 0)):.4f}")
     _sl_plan = c.get("safety_levels") or []
@@ -273,7 +372,6 @@ def build_grid_after_base(key, inst):
 
 
 def check_position(key, inst):
-    """Моніторинг активної позиції."""
     from grid_bot import engine
 
     s = inst["settings"]
@@ -302,19 +400,43 @@ def check_position(key, inst):
             else:
                 break
         if len(filled) > len(c["filled_safety"]):
-            # v1.02: зафіксувати час нових safety-заповнень
             prev_filled = set(c.get("filled_safety") or [])
             new_indices = [i for i in filled if i not in prev_filled]
             if new_indices:
                 sf_list = list(c.get("safety_fills") or [])
                 now_ts = int(time.time())
+                try:
+                    execs_sf = exchange.get_executions(sym, limit=50, position_idx=pidx, key=key)
+                except Exception:
+                    execs_sf = []
+                base_side_sf = _base_side(inst)
+                ids_sf = c.get("safety_order_ids") or []
                 for ni in new_indices:
-                    sf_list.append({
-                        "i": ni,
-                        "ts": now_ts,
-                        "price": float(c["safety_levels"][ni]) if ni < len(c["safety_levels"]) else 0,
-                        "qty": float(c["safety_qtys"][ni]) if ni < len(c["safety_qtys"]) else 0,
-                    })
+                    lv = float(c["safety_levels"][ni]) if ni < len(c["safety_levels"]) else 0
+                    qv = float(c["safety_qtys"][ni]) if ni < len(c["safety_qtys"]) else 0
+                    oid = ids_sf[ni] if ni < len(ids_sf) else None
+                    match = None
+                    if oid:
+                        for ex in execs_sf:
+                            if ex.get("orderId") == oid:
+                                match = ex
+                                break
+                    if not match and lv > 0 and qv > 0:
+                        for ex in execs_sf:
+                            if ex.get("side") != base_side_sf:
+                                continue
+                            try:
+                                ep = float(ex.get("execPrice", 0))
+                                eq = float(ex.get("execQty", 0))
+                                if abs(ep - lv) / max(lv, 1e-9) <= 0.002 and abs(eq - qv) <= max(1e-6, qv * 0.1):
+                                    match = ex
+                                    break
+                            except Exception:
+                                pass
+                    sf_ts = int(match.get("execTime", 0)) // 1000 if match else now_ts
+                    sf_price = float(match.get("execPrice", lv) or lv) if match else lv
+                    sf_qty = float(match.get("execQty", qv) or qv) if match else qv
+                    sf_list.append({"i": ni, "ts": sf_ts, "price": sf_price, "qty": sf_qty})
                 c["safety_fills"] = sf_list
 
             c["filled_safety"] = filled
@@ -335,7 +457,6 @@ def check_position(key, inst):
 
 
 def check_base_fill(key, inst):
-    """Моніторинг очікування базового ліміту."""
     from grid_bot import engine
 
     if inst["status"] != "WAITING_BASE_FILL":
@@ -356,8 +477,28 @@ def check_base_fill(key, inst):
         c["total_qty"] = float(pos.get("size", c.get("base_qty", 0)))
         if not c.get("safety_levels"):
             safety.recalc_safety_levels(inst, key)
+
+        # v1.04: реальний час/ціна базового виконання
+        et_new = 0
+        ep_new = 0.0
+        try:
+            execs_bf = exchange.get_executions(sym, limit=30, position_idx=pidx, key=key)
+            bex = _find_base_exec(execs_bf, c, inst)
+            if bex:
+                et_new = int(bex.get("execTime", 0)) // 1000
+                ep_new = float(bex.get("execPrice", 0) or 0)
+        except Exception:
+            pass
+        if et_new <= 0:
+            et_new = int(time.time())
+        if ep_new <= 0:
+            ep_new = c["avg_price"]
+        c["entry_ts"] = et_new
+        c["entry_price"] = ep_new
+
         add_grid_log(
-            f"[{key}] Базовий ордер виконано: {c['total_qty']} @ {c['avg_price']}",
+            f"[{key}] Базовий ордер виконано: {c['total_qty']} @ {c['avg_price']} "
+            f"(exec {et_new} @ {ep_new})",
             "cycle", key
         )
         build_grid_after_base(key, inst)
@@ -415,7 +556,6 @@ def check_base_fill(key, inst):
 
 
 def determine_close_reason(inst):
-    """Визначає причину закриття позиції по останніх виконаннях. True = SL, False = TP."""
     sym = inst["symbol"]
     c = inst["cycle"]
     pidx = _pidx(inst)
@@ -446,7 +586,6 @@ def determine_close_reason(inst):
 
 
 def get_exchange_pnl(sym, direction, since_ts_ms=None, total_qty=None):
-    """Тягне closedPnl з біржі за останні 3 хв (або з since_ts_ms)."""
     try:
         records = exchange.get_closed_pnl(sym, limit=50)
         if not records:
@@ -482,13 +621,13 @@ def get_exchange_pnl(sym, direction, since_ts_ms=None, total_qty=None):
 
 
 def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
-    """Закриття циклу."""
     from grid_bot import engine
 
     s = inst["settings"]
     c = inst["cycle"]
     sym = inst["symbol"]
     d = inst["direction"]
+    pidx = _pidx(inst)
 
     exchange.cancel_all_orders(sym, key=key)
 
@@ -517,8 +656,24 @@ def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
         "cycle", key
     )
 
+    # v1.04: реальний час/ціна закриття з executions
     exit_ts = int(time.time())
     exit_price = float((c.get("tp") if not by_sl else c.get("sl")) or 0)
+    try:
+        execs_c = exchange.get_executions(sym, limit=20, position_idx=pidx)
+        close_side_c = _close_side(inst)
+        close_execs = [ex for ex in execs_c if ex.get("side") == close_side_c]
+        if close_execs:
+            close_execs.sort(key=lambda ex: int(ex.get("execTime", 0)), reverse=True)
+            ce = close_execs[0]
+            et = int(ce.get("execTime", 0)) // 1000
+            ep = float(ce.get("execPrice", 0) or 0)
+            if et > 0:
+                exit_ts = et
+            if ep > 0:
+                exit_price = ep
+    except Exception:
+        pass
 
     record = {
         "key": key,
@@ -539,7 +694,6 @@ def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
         "balance_after": round(balance_end, 2),
         "reason": reason,
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-        # v1.02: для маркерів на графіку
         "entry_ts": c.get("entry_ts", 0),
         "entry_price": c.get("entry_price", 0),
         "safety_fills": list(c.get("safety_fills") or []),
@@ -595,7 +749,6 @@ def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
 
 
 def check_trailing(key, inst):
-    """Якщо пауза після TP минула — старт нового циклу."""
     from grid_bot import engine
 
     if inst["status"] != "WAITING_TRAILING":
@@ -607,7 +760,6 @@ def check_trailing(key, inst):
 
 
 def reposition_base_limit(key, inst):
-    """Переставляє базовий ліміт по поточній ціні."""
     from grid_bot import engine
 
     s = inst["settings"]
@@ -670,7 +822,6 @@ def reposition_base_limit(key, inst):
     c["base_filled"] = False
     c["total_qty"] = 0.0
     c["wait_started"] = time.time()
-    # v1.02: новий базовий ліміт — скидаємо entry/safety_fills
     c["entry_ts"] = 0
     c["entry_price"] = 0.0
     c["safety_fills"] = []
@@ -689,7 +840,6 @@ def reposition_base_limit(key, inst):
 
 
 def close_first(key):
-    """Примусове закриття позиції по ринку + скидання циклу."""
     from grid_bot import engine
 
     inst = grid_state["instances"].get(key)
