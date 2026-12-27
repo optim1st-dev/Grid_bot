@@ -2,12 +2,15 @@
 grid_bot/web/settings_panel.py — форма налаштувань активного бота.
 
 render_block_sidebar(state) → HTML:
+- Блок «Активний бот» з id="activeBotInfo" (оновлюється з JS)
 - Плече, маржа, ризик, крок safety, множник, кількість safety,
   макс. ліміток на біржі, TP-відступ, SL, no_sl, пауза, тип базового ордера,
   ціна ліміту, макс. дрейф ліміту
 - Кнопка «Зберегти»
+- Підказка про те, що плече/маржа застосуються з наступного циклу
 
-Поле oco_off прибрано (OCO немає в v1.00).
+Поля мають id (f_leverage, f_margin_mode, ...) — JS використовує їх для
+підтягування налаштувань активного бота через /api/state.
 """
 
 
@@ -20,7 +23,7 @@ def render_block_sidebar(state: dict) -> str:
     return f"""
     <div class="card">
       <h2>⚙ Налаштування</h2>
-      <div style="margin-bottom:10px;padding:8px;background:#0f131a;border:1px solid #262b38;border-radius:6px;font-size:12px;">
+      <div id="activeBotInfo" style="margin-bottom:10px;padding:8px;background:#0f131a;border:1px solid #262b38;border-radius:6px;font-size:12px;">
         <div style="color:#8c93a3;margin-bottom:3px;">Активний бот:</div>
         <div style="font-size:14px;font-weight:bold;color:#fff;">
           {symbol or '—'} <span style="color:{dir_color};">{direction or ''}</span>
@@ -51,5 +54,8 @@ def render_block_sidebar(state: dict) -> str:
       <div class="rule-row"><span>Ціна ліміту (0=ринок)</span><input type="number" id="f_base_limit_price" value="{s.get('base_limit_price', 0.0)}" step="0.0001"></div>
       <div class="rule-row"><span>Макс. дрейф ліміту %</span><input type="number" id="f_base_limit_max_drift_pct" value="{s.get('base_limit_max_drift_pct', 0.2)}" step="0.05" min="0"></div>
       <button type="button" class="btn-blue" onclick="saveSettings()" style="width:100%;margin-top:8px;">💾 Зберегти</button>
+      <div style="font-size:11px;color:#8c93a3;margin-top:6px;line-height:1.4;">
+        ⚠ Зміни плеча, маржі, TP, SL застосуються з наступного циклу (поточний цикл уже використовує старі значення).
+      </div>
     </div>
     """
