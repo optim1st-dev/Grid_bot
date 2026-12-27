@@ -1,17 +1,8 @@
 """
 grid_bot/recovery.py — відновлення стану після рестарту Render або обриву зв'язку.
 
-Містить:
-- recover_all         — головна функція recovery (Case A/B/C/D/E)
-- maybe_retry_recovery — повторні спроби, якщо Диск не відповів
-
-Логіка Case A (позиція є на біржі):
-1. Визначити filled_safety по розміру позиції (base_qty + safety_qtys).
-2. Зіставити відкриті лімітні ордери на біржі зі збереженими safety-рівнями:
-   - спочатку по safety_order_ids (найточніше);
-   - потім по ціні+qty (для тих, що не знайшли по id).
-3. Оновити safety_order_ids і active_safety_indices.
-4. Виставити решту safety до max_active_limits через build_grid_after_base.
+v1.02: при Case A заповнюємо safety_fills для тих, що заповнились під час downtime
+       (ts=0 — на графіку буде показано на entry_ts як fallback).
 """
 
 import time
@@ -27,26 +18,8 @@ RECOVERY_MAX_RETRIES = 300
 
 
 def recover_all():
-    """
-    Головна функція recovery.
-
-    Алгоритм:
-    1. Отримати список ключів з Диска (list_instance_keys).
-    2. Завантажити кожен інстанс і цикл (ensure_instance_loaded).
-    3. Визначити активні (з позицією, ордером або fill).
-    4. Для кожного активного:
-       - перевірити safety-напрямок;
-       - отримати позицію з біржі;
-       - Case A: позиція є → зіставити з ордерами на біржі, відновити RUNNING;
-       - Case B: позиції немає, але був fill → on_cycle_closed;
-       - Case C: базовий ліміт висить → WAITING_BASE_FILL;
-       - Case D: базовий виконано → on_cycle_closed;
-       - Case E: нічого немає → скинути цикл, IDLE.
-    5. Встановити recovery_done = True.
-    """
     from grid_bot import engine
 
-    # Запобігаємо одночасному запуску recovery
     if grid_state.get("_recovery_in_progress"):
         return
     grid_state["_recovery_in_progress"] = True
@@ -99,16 +72,14 @@ def recover_all():
             engine.cache_position(inst, k, pos)
 
             if pos and float(pos.get("size", 0)) > 0:
-                # ============================================================
-                # Case A: позиція є — відновлюємо RUNNING з зіставленням ордерів
-                # ============================================================
+                # Case A: позиція є
                 size = float(pos.get("size", 0))
                 avg = float(pos.get("avgPrice", 0))
                 c["total_qty"] = size
                 c["avg_price"] = avg
                 c["base_filled"] = True
 
-                # 1) Визначити filled_safety по розміру позиції
+                # 1) filled_safety по розміру позиції
                 filled = []
                 base_qty_c = float(c.get("base_qty") or 0)
                 safety_qtys_c = c.get("safety_qtys") or []
@@ -121,6 +92,23 @@ def recover_all():
                         else:
                             break
                 c["filled_safety"] = filled
+
+                # v1.02: заповнити safety_fills (ts=0 для нових, що стались під час downtime)
+                _sl_vals_tmp = c.get("safety_levels") or []
+                sf_list = list(c.get("safety_fills") or [])
+                sf_by_i = {sf.get("i"): sf for sf in sf_list if isinstance(sf, dict)}
+                added_sf = False
+                for i in filled:
+                    if i not in sf_by_i:
+                        sf_list.append({
+                            "i": i,
+                            "ts": 0,
+                            "price": float(_sl_vals_tmp[i]) if i < len(_sl_vals_tmp) else 0,
+                            "qty": float(safety_qtys_c[i]) if i < len(safety_qtys_c) else 0,
+                        })
+                        added_sf = True
+                if added_sf:
+                    c["safety_fills"] = sf_list
 
                 # 2) Зіставити з відкритими лімітними ордерами на біржі
                 orders = exchange.get_open_orders(sym, position_idx=pidx, key=k)
@@ -137,7 +125,6 @@ def recover_all():
                 new_safety_ids = [None] * len(safety_levels_c)
                 active = []
 
-                # 2a) По збережених id (найточніше)
                 for i in range(min(len(safety_levels_c), len(safety_ids_saved))):
                     if i in filled:
                         continue
@@ -146,7 +133,6 @@ def recover_all():
                         new_safety_ids[i] = oid
                         active.append(i)
 
-                # 2b) По ціні+qty для тих, що не знайшли по id
                 used_order_ids = set(x for x in new_safety_ids if x)
                 for i in range(len(safety_levels_c)):
                     if i in filled or i in active:
@@ -195,7 +181,6 @@ def recover_all():
 
             was_filled = bool(c.get("base_filled")) or float(c.get("total_qty", 0)) > 0
             if was_filled:
-                # Case B: був fill, але позиції немає — закриваємо цикл
                 by_sl = cycle.determine_close_reason(inst)
                 add_grid_log(
                     f"[{k}] Позицію закрито, поки бот не працював "
@@ -209,7 +194,6 @@ def recover_all():
 
             orders = exchange.get_open_orders(sym, position_idx=pidx, key=k)
             if cycle._find_base_open(orders, c, inst):
-                # Case C: базовий ліміт висить
                 inst["status"] = "WAITING_BASE_FILL"
                 add_grid_log(
                     f"[{k}] Відновлено очікування базового ліміту",
@@ -220,7 +204,6 @@ def recover_all():
             execs = exchange.get_executions(sym, limit=30, position_idx=pidx, key=k)
             base_exec = cycle._find_base_exec(execs, c, inst)
             if base_exec:
-                # Case D: базовий виконано, позиції немає
                 by_sl = cycle.determine_close_reason(inst)
                 add_grid_log(
                     f"[{k}] Базовий ордер виконано, позиції немає — фіксуємо закриття циклу",
@@ -231,7 +214,6 @@ def recover_all():
                 cycle.on_cycle_closed(k, inst, by_sl=by_sl, since_ts_ms=since_ts_ms)
                 continue
 
-            # Case E: нічого немає — скидаємо цикл
             add_grid_log(
                 f"[{k}] Ні базового ордера, ні позиції, ні виконань — скидаємо цикл",
                 "recovery", k
@@ -253,10 +235,6 @@ def recover_all():
 
 
 def maybe_retry_recovery():
-    """
-    Якщо інстансів у пам'яті 0 (Диск не відповів при старті) —
-    кожні 20 с повторювати recover_all(). До 300 спроб.
-    """
     if grid_state["instances"]:
         return
     retries = grid_state.get("recovery_retries", 0)
