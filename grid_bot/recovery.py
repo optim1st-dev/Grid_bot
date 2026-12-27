@@ -1,8 +1,10 @@
 """
 grid_bot/recovery.py — відновлення стану після рестарту Render або обриву зв'язку.
 
-v1.02: при Case A заповнюємо safety_fills для тих, що заповнились під час downtime
-       (ts=0 — на графіку буде показано на entry_ts як fallback).
+v1.04:
+- Case A: не ставить fake ts=0 у safety_fills; викликає cycle.sync_timestamps_from_execs
+  (реальні execTime/execPrice з get_executions для входу і safety)
+- якщо entry_ts був фейковий (20:18) — sync перезапише реальним часом виконання
 """
 
 import time
@@ -93,22 +95,8 @@ def recover_all():
                             break
                 c["filled_safety"] = filled
 
-                # v1.02: заповнити safety_fills (ts=0 для нових, що стались під час downtime)
-                _sl_vals_tmp = c.get("safety_levels") or []
-                sf_list = list(c.get("safety_fills") or [])
-                sf_by_i = {sf.get("i"): sf for sf in sf_list if isinstance(sf, dict)}
-                added_sf = False
-                for i in filled:
-                    if i not in sf_by_i:
-                        sf_list.append({
-                            "i": i,
-                            "ts": 0,
-                            "price": float(_sl_vals_tmp[i]) if i < len(_sl_vals_tmp) else 0,
-                            "qty": float(safety_qtys_c[i]) if i < len(safety_qtys_c) else 0,
-                        })
-                        added_sf = True
-                if added_sf:
-                    c["safety_fills"] = sf_list
+                # v1.04: реальні часи/ціни entry+safety з Bybit executions
+                cycle.sync_timestamps_from_execs(k, inst)
 
                 # 2) Зіставити з відкритими лімітними ордерами на біржі
                 orders = exchange.get_open_orders(sym, position_idx=pidx, key=k)
