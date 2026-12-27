@@ -1,13 +1,11 @@
 """
 grid_bot/web/__init__.py — повний рендер сторінки Grid Bot.
 
-v1.03:
-- маркери без тексту: вхід і заповнені safety — трикутники ▲/▼
-- TP exit — «$» на зеленому кружку, SL exit — «✕» на червоному
-- тултіп при наведенні/торканні: час + OHLC
-- відступ справа 3 свічки
-- кнопка «Розгорнути/Згорнути» (fullscreen), Esc — вихід
-- короткі підписи ліній (P1, S1, TP, SL, Avg, Live)
+v1.04:
+- snapTimeToCandles: floor-свічка (та, що містить час) + null поза діапазоном
+- safety-маркери тільки з реальним ts (без fallback на entryTs)
+- тултіп в UTC (щоб збігався з віссю і логами)
+- повний screen / tooltip / 3 свічки справа (з v1.03)
 """
 
 from grid_bot.web.account_bar import render_block_account
@@ -199,6 +197,8 @@ function escapeHtml(s) {
     .replace(/>/g, '&gt;');
 }
 
+function pad2(n) { return String(n).padStart(2, '0'); }
+
 function logsToText(logs) {
   return (logs || []).map(l => {
     const t = l.time || '';
@@ -312,20 +312,28 @@ function clearPriceLines() {
   priceLines = [];
 }
 
-function snapTimeToCandles(ts, candles) {
-  if (!candles || !candles.length || !ts) return ts;
+function snapTimeToCandles(ts, candles, tf) {
+  // v1.04: повертаємо свічку floor (ту, що містить час), або null якщо поза діапазоном
+  if (!candles || !candles.length || !ts) return null;
   const t = Number(ts);
+  if (t <= 0) return null;
+  const first = candles[0].time;
+  const last = candles[candles.length - 1].time;
+  const tfSecMap = { "1": 60, "5": 300, "15": 900, "60": 3600, "240": 14400 };
+  const tfSec = tfSecMap[String(tf)] || 60;
+  if (t < first - tfSec) return null;
+  if (t > last + tfSec * 2) return null;
+
   let lo = 0, hi = candles.length - 1;
   while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (candles[mid].time < t) lo = mid + 1;
-    else hi = mid;
+    const mid = (lo + hi + 1) >> 1;
+    if (candles[mid].time <= t) lo = mid;
+    else hi = mid - 1;
   }
-  const after = candles[lo];
-  const before = lo > 0 ? candles[lo - 1] : null;
-  if (!before) return after.time;
-  if (Math.abs(after.time - t) < Math.abs(t - before.time)) return after.time;
-  return before.time;
+  if (candles[lo].time > t) {
+    return candles[0].time;
+  }
+  return candles[lo].time;
 }
 
 function toggleChartFullscreen() {
@@ -378,10 +386,13 @@ function drawChart(data) {
         tip.style.display = 'none';
         return;
       }
+      // v1.04: час у UTC, як вісь графіка і логи
       const dt = new Date(param.time * 1000);
-      const timeStr = dt.toLocaleString('uk-UA', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      const timeStr =
+        pad2(dt.getUTCDate()) + '.' + pad2(dt.getUTCMonth() + 1) +
+        ' ' + pad2(dt.getUTCHours()) + ':' + pad2(dt.getUTCMinutes());
       tip.innerHTML =
-        'Час: ' + escapeHtml(timeStr) +
+        'Час (UTC): ' + escapeHtml(timeStr) +
         '<br>O: ' + Number(d.open).toFixed(4) +
         ' H: ' + Number(d.high).toFixed(4) +
         ' L: ' + Number(d.low).toFixed(4) +
@@ -435,7 +446,6 @@ function drawChart(data) {
   }
 
   safetyLevels.forEach((lv, i) => {
-    const qty = safetyQtys[i] !== undefined ? safetyQtys[i] : "";
     let color, style, width, title;
     if (filledSet.has(i)) {
       color = "#8c93a3";
@@ -483,28 +493,32 @@ function drawChart(data) {
     priceLines.push(pl);
   });
 
-  // === Маркери (без тексту для входу/safety) ===
+  // === Маркери ===
   const markers = [];
   const dirPosition = dir === "LONG" ? "belowBar" : "aboveBar";
   const dirShape = dir === "LONG" ? "arrowUp" : "arrowDown";
+  const tfStr = String(data.tf || currentTf);
 
   if (entryTs > 0 && entryPrice > 0) {
-    markers.push({
-      time: snapTimeToCandles(entryTs, candles),
-      position: dirPosition,
-      color: "#3b82f6",
-      shape: dirShape
-    });
+    const st = snapTimeToCandles(entryTs, candles, tfStr);
+    if (st !== null) {
+      markers.push({
+        time: st,
+        position: dirPosition,
+        color: "#3b82f6",
+        shape: dirShape
+      });
+    }
   }
 
   filledSet.forEach(i => {
-    const lv = safetyLevels[i];
-    if (lv === undefined) return;
     const sf = safetyFillsByI[i];
-    let ts = (sf && sf.ts && Number(sf.ts) > 0) ? Number(sf.ts) : entryTs;
-    if (!ts) return;
+    // v1.04: без реального ts не малюємо (жодних fallback на entryTs)
+    if (!sf || !(Number(sf.ts) > 0)) return;
+    const st = snapTimeToCandles(Number(sf.ts), candles, tfStr);
+    if (st === null) return;
     markers.push({
-      time: snapTimeToCandles(ts, candles),
+      time: st,
       position: dirPosition,
       color: "#f59e0b",
       shape: dirShape
@@ -513,12 +527,11 @@ function drawChart(data) {
 
   const le = data.last_exit;
   if (le && le.ts && le.price && candles.length) {
-    const minT = candles[0].time - 3600;
-    const maxT = candles[candles.length - 1].time + 3600;
-    if (Number(le.ts) >= minT && Number(le.ts) <= maxT) {
+    const st = snapTimeToCandles(Number(le.ts), candles, tfStr);
+    if (st !== null) {
       const isTP = String(le.reason || "").toUpperCase() === "TP";
       markers.push({
-        time: snapTimeToCandles(Number(le.ts), candles),
+        time: st,
         position: isTP ? "aboveBar" : "belowBar",
         color: isTP ? "#089981" : "#f23645",
         shape: "circle",
@@ -538,7 +551,6 @@ function drawChart(data) {
   });
   candleSeries.setMarkers(uniqMarkers);
 
-  // Відступ справа 3 свічки (при зміні символу/ТФ)
   const total = candles.length;
   const chartKey = (data.symbol || '') + '|' + (data.tf || '') + '|' + (data.key || '');
   if (total > 0 && window._chartKey !== chartKey) {
