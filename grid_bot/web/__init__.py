@@ -1,11 +1,15 @@
 """
 grid_bot/web/__init__.py — повний рендер сторінки Grid Bot.
 
-v1.04:
-- snapTimeToCandles: floor-свічка (та, що містить час) + null поза діапазоном
-- safety-маркери тільки з реальним ts (без fallback на entryTs)
-- тултіп в UTC (щоб збігався з віссю і логами)
-- повний screen / tooltip / 3 свічки справа (з v1.03)
+v1.05:
+- маркери малюються на окремому canvas поверх графіка (#chartOverlay)
+  в точній точці (час, ціна), а не над/під свічкою
+- час → timeToCoordinate з інтерполяцією між сусідніми свічками
+- ціна → priceToCoordinate
+- перемальовка на зміну видимого діапазону (зум/пан), resize, fullscreen
+- маркери: вхід ▲/▼ синій, safety ▲/▼ оранжевий, TP exit $ у колі зеленому,
+  SL exit ✕ у колі червоному
+- старий setMarkers прибрано (він завжди above/belowBar — не те, що треба)
 """
 
 from grid_bot.web.account_bar import render_block_account
@@ -59,6 +63,7 @@ def render_grid_bot_page(state: dict) -> str:
   .log-copy-status { font-size: 11px; color: #8c93a3; margin-top: 6px; min-height: 14px; }
   .chart-frame { position: relative; width: 100%; height: 400px; background: #0f131a; border: 1px solid #323846; border-radius: 8px; overflow: hidden; }
   #chart { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+  #chartOverlay { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 5; }
   .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: #8c93a3; margin-top: 6px; }
   #chartTooltip {
     position: absolute;
@@ -153,6 +158,8 @@ let latestLogs = [];
 window._gridLoading = false;
 window._lastActiveKey = undefined;
 window._chartKey = null;
+let overlayCanvas = null;
+let resizeObserver = null;
 
 function showBanner(msg) {
   const b = document.getElementById('jsErrorBanner');
@@ -292,6 +299,7 @@ function selectTf(tf) {
   document.querySelectorAll('.tf-btn').forEach(b => {
     b.className = (b.dataset.tf === tf) ? 'tf-btn btn-blue' : 'tf-btn btn-gray';
   });
+  window._chartKey = null;
   loadChart();
 }
 
@@ -312,30 +320,6 @@ function clearPriceLines() {
   priceLines = [];
 }
 
-function snapTimeToCandles(ts, candles, tf) {
-  // v1.04: повертаємо свічку floor (ту, що містить час), або null якщо поза діапазоном
-  if (!candles || !candles.length || !ts) return null;
-  const t = Number(ts);
-  if (t <= 0) return null;
-  const first = candles[0].time;
-  const last = candles[candles.length - 1].time;
-  const tfSecMap = { "1": 60, "5": 300, "15": 900, "60": 3600, "240": 14400 };
-  const tfSec = tfSecMap[String(tf)] || 60;
-  if (t < first - tfSec) return null;
-  if (t > last + tfSec * 2) return null;
-
-  let lo = 0, hi = candles.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (candles[mid].time <= t) lo = mid;
-    else hi = mid - 1;
-  }
-  if (candles[lo].time > t) {
-    return candles[0].time;
-  }
-  return candles[lo].time;
-}
-
 function toggleChartFullscreen() {
   const card = document.getElementById('chartCard');
   const btn = document.getElementById('chartFullscreenBtn');
@@ -349,6 +333,186 @@ function toggleChartFullscreen() {
       if (currentData) drawChart(currentData);
     }
   }, 80);
+}
+
+// ===== Overlay canvas для точних маркерів (час + ціна) =====
+
+function ensureOverlayCanvas() {
+  if (!overlayCanvas) {
+    overlayCanvas = document.getElementById('chartOverlay');
+  }
+  return overlayCanvas;
+}
+
+function setupOverlayResize() {
+  const frame = document.getElementById('chartFrame');
+  if (!frame || resizeObserver) return;
+  try {
+    resizeObserver = new ResizeObserver(() => {
+      requestAnimationFrame(drawOverlayMarkers);
+    });
+    resizeObserver.observe(frame);
+  } catch (e) {}
+}
+
+function timeToXPrecise(tsSec) {
+  // Точна координата X для часу (секунди), з інтерполяцією між сусідніми свічками.
+  // Повертає null якщо час поза видимим діапазоном.
+  if (!chart || !candleSeries || !currentData) return null;
+  const candles = currentData.candles || [];
+  if (!candles.length) return null;
+  const t = Number(tsSec);
+  if (!t || isNaN(t) || t <= 0) return null;
+
+  const times = candles.map(c => c.time);
+  const first = times[0];
+  const last = times[times.length - 1];
+  if (t < first) return null;
+  // дозволяємо трохи за останню свічку (вона ще формується)
+  const avgStep = times.length > 1 ? (last - first) / (times.length - 1) : 60;
+  if (t > last + avgStep) return null;
+
+  let lo = 0, hi = times.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (times[mid] <= t) lo = mid;
+    else hi = mid - 1;
+  }
+
+  const x1 = chart.timeScale().timeToCoordinate(times[lo]);
+  if (x1 === null || x1 === undefined) return null;
+
+  if (lo === times.length - 1) {
+    return x1;
+  }
+
+  const x2 = chart.timeScale().timeToCoordinate(times[lo + 1]);
+  if (x2 === null || x2 === undefined) return null;
+
+  const dt = times[lo + 1] - times[lo];
+  const frac = dt > 0 ? (t - times[lo]) / dt : 0;
+  return x1 + (x2 - x1) * frac;
+}
+
+function priceToYPrecise(price) {
+  if (!candleSeries) return null;
+  const p = Number(price);
+  if (!p || isNaN(p)) return null;
+  const y = candleSeries.priceToCoordinate(p);
+  if (y === null || y === undefined) return null;
+  return y;
+}
+
+function drawTriangleUp(ctx, cx, cy, r, fill, stroke) {
+  // центр трикутника в (cx, cy)
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - r);
+  ctx.lineTo(cx - r, cy + r * 0.7);
+  ctx.lineTo(cx + r, cy + r * 0.7);
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+function drawTriangleDown(ctx, cx, cy, r, fill, stroke) {
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + r);
+  ctx.lineTo(cx - r, cy - r * 0.7);
+  ctx.lineTo(cx + r, cy - r * 0.7);
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+function drawCircleWithText(ctx, cx, cy, r, fill, stroke, text, textColor) {
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  if (text) {
+    ctx.fillStyle = textColor || '#ffffff';
+    ctx.font = 'bold ' + Math.round(r * 1.25) + 'px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, cx, cy + 1);
+  }
+}
+
+function drawOverlayMarkers() {
+  const canvas = ensureOverlayCanvas();
+  if (!canvas || !chart || !candleSeries || !currentData) return;
+  const frame = canvas.parentElement;
+  if (!frame) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const W = frame.clientWidth;
+  const H = frame.clientHeight;
+  if (W < 10 || H < 10) return;
+
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const c = currentData.cycle || {};
+  const dir = currentData.direction || "SHORT";
+  const safetyFills = c.safety_fills || [];
+  const entryTs = Number(c.entry_ts || 0);
+  const entryPrice = Number(c.entry_price || c.p1 || 0);
+
+  // Вхід
+  if (entryTs > 0 && entryPrice > 0) {
+    const x = timeToXPrecise(entryTs);
+    const y = priceToYPrecise(entryPrice);
+    if (x !== null && y !== null) {
+      const r = 7;
+      if (dir === 'LONG') drawTriangleUp(ctx, x, y, r, '#3b82f6', '#ffffff');
+      else drawTriangleDown(ctx, x, y, r, '#3b82f6', '#ffffff');
+    }
+  }
+
+  // Safety filled
+  safetyFills.forEach(sf => {
+    if (!sf || !sf.ts || !sf.price) return;
+    const x = timeToXPrecise(sf.ts);
+    const y = priceToYPrecise(sf.price);
+    if (x !== null && y !== null) {
+      const r = 5;
+      if (dir === 'LONG') drawTriangleUp(ctx, x, y, r, '#f59e0b', null);
+      else drawTriangleDown(ctx, x, y, r, '#f59e0b', null);
+    }
+  });
+
+  // Last exit
+  const le = currentData.last_exit;
+  if (le && le.ts && le.price) {
+    const x = timeToXPrecise(le.ts);
+    const y = priceToYPrecise(le.price);
+    if (x !== null && y !== null) {
+      const isTP = String(le.reason || '').toUpperCase() === 'TP';
+      const r = 8;
+      drawCircleWithText(ctx, x, y, r, isTP ? '#089981' : '#f23645', '#ffffff', isTP ? '$' : '✕', '#ffffff');
+    }
+  }
 }
 
 function drawChart(data) {
@@ -386,7 +550,6 @@ function drawChart(data) {
         tip.style.display = 'none';
         return;
       }
-      // v1.04: час у UTC, як вісь графіка і логи
       const dt = new Date(param.time * 1000);
       const timeStr =
         pad2(dt.getUTCDate()) + '.' + pad2(dt.getUTCMonth() + 1) +
@@ -399,6 +562,12 @@ function drawChart(data) {
         ' C: ' + Number(d.close).toFixed(4);
       tip.style.display = 'block';
     });
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+      requestAnimationFrame(drawOverlayMarkers);
+    });
+
+    setupOverlayResize();
   }
   candleSeries.setData(candles);
 
@@ -409,17 +578,8 @@ function drawChart(data) {
   const filledSet = new Set(c.filled_safety || []);
   const activeSet = new Set(c.active_safety_indices || []);
   const entryPrice = Number(c.entry_price || c.p1 || 0);
-  const entryTs = Number(c.entry_ts || 0);
   const avgPrice = Number(c.avg_price || 0);
   const safetyLevels = c.safety_levels || [];
-  const safetyQtys = c.safety_qtys || [];
-  const safetyFills = c.safety_fills || [];
-  const safetyFillsByI = {};
-  safetyFills.forEach(sf => {
-    if (sf && sf.i !== undefined && sf.i !== null) {
-      safetyFillsByI[Number(sf.i)] = sf;
-    }
-  });
 
   const lines = [];
 
@@ -493,63 +653,9 @@ function drawChart(data) {
     priceLines.push(pl);
   });
 
-  // === Маркери ===
-  const markers = [];
-  const dirPosition = dir === "LONG" ? "belowBar" : "aboveBar";
-  const dirShape = dir === "LONG" ? "arrowUp" : "arrowDown";
-  const tfStr = String(data.tf || currentTf);
-
-  if (entryTs > 0 && entryPrice > 0) {
-    const st = snapTimeToCandles(entryTs, candles, tfStr);
-    if (st !== null) {
-      markers.push({
-        time: st,
-        position: dirPosition,
-        color: "#3b82f6",
-        shape: dirShape
-      });
-    }
-  }
-
-  filledSet.forEach(i => {
-    const sf = safetyFillsByI[i];
-    // v1.04: без реального ts не малюємо (жодних fallback на entryTs)
-    if (!sf || !(Number(sf.ts) > 0)) return;
-    const st = snapTimeToCandles(Number(sf.ts), candles, tfStr);
-    if (st === null) return;
-    markers.push({
-      time: st,
-      position: dirPosition,
-      color: "#f59e0b",
-      shape: dirShape
-    });
-  });
-
-  const le = data.last_exit;
-  if (le && le.ts && le.price && candles.length) {
-    const st = snapTimeToCandles(Number(le.ts), candles, tfStr);
-    if (st !== null) {
-      const isTP = String(le.reason || "").toUpperCase() === "TP";
-      markers.push({
-        time: st,
-        position: isTP ? "aboveBar" : "belowBar",
-        color: isTP ? "#089981" : "#f23645",
-        shape: "circle",
-        text: isTP ? "$" : "✕"
-      });
-    }
-  }
-
-  markers.sort((a, b) => a.time - b.time);
-  const seenMk = new Set();
-  const uniqMarkers = [];
-  markers.forEach(m => {
-    const key = m.time + "|" + (m.text || "") + "|" + (m.color || "") + "|" + (m.shape || "") + "|" + (m.position || "");
-    if (seenMk.has(key)) return;
-    seenMk.add(key);
-    uniqMarkers.push(m);
-  });
-  candleSeries.setMarkers(uniqMarkers);
+  // v1.05: lightweight-charts setMarkers не використовуємо (він завжди above/belowBar).
+  // Маркери малюємо на overlay canvas точно в (час, ціна).
+  candleSeries.setMarkers([]);
 
   const total = candles.length;
   const chartKey = (data.symbol || '') + '|' + (data.tf || '') + '|' + (data.key || '');
@@ -567,6 +673,8 @@ function drawChart(data) {
     symEl.innerText = (data.symbol || '—') + (data.direction ? ' ' + data.direction : '');
   }
   document.getElementById('chartPrice').innerText = live ? ('$' + live.toFixed(4)) : '—';
+
+  requestAnimationFrame(drawOverlayMarkers);
 }
 
 function applyActiveBotHeader(key, symbol, direction) {
@@ -776,6 +884,7 @@ async function forceReloadState() {
     await apiFetch(GRID_BASE + '/api/state?force=1');
   } catch (e) {}
   window._lastActiveKey = undefined;
+  window._chartKey = null;
   await refreshState();
   loadChart();
 }
@@ -913,6 +1022,10 @@ document.addEventListener('keydown', (e) => {
     const card = document.getElementById('chartCard');
     if (card && card.classList.contains('fullscreen')) toggleChartFullscreen();
   }
+});
+
+window.addEventListener('resize', () => {
+  requestAnimationFrame(drawOverlayMarkers);
 });
 
 window.addEventListener('load', () => {
