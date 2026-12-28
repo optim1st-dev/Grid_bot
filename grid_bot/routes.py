@@ -1,8 +1,19 @@
 """
 grid_bot/routes.py — HTTP API + рендер сторінки Grid Bot.
 
-/api/chart_data додає "markers" — всі маркери для символу (з журналу markers.json).
-last_exit прибрано (замінюється маркерами).
+Містить:
+- хуки before_request (_ensure_started) і after_request (no-cache headers)
+- хелпери _get_pub, _fetch_klines, _fetch_klines_cached
+- _auto_active_key, _ensure_compat_fields, _resolve_key, _bot_summary
+- ендпоінти /, /api/ping, /api/logs, /api/state, /api/chart_data,
+  /api/settings, /api/start, /api/pause, /api/stop, /api/close_reset,
+  /api/bot/list, /api/bot/create, /api/bot/select, /api/bot/delete, /api/diag
+
+v1.07:
+- /api/state: cycle і _bot_summary віддають trade_id
+- /api/chart_data: cycle віддає trade_id
+- /api/diag: додано trade_id у instances
+- markers_mod.get_markers_for_symbol для /api/chart_data (всі маркери символу з markers.json)
 """
 
 import time
@@ -118,6 +129,7 @@ def _ensure_compat_fields():
         grid_state["cycle"] = inst["cycle"]
         grid_state["status"] = inst["status"]
         grid_state["cycle_id"] = inst.get("cycle_id", 0)
+        grid_state["trade_id"] = inst.get("trade_id")
     else:
         fallback = new_instance("BTCUSDT_SHORT")
         grid_state["symbol"] = ""
@@ -126,6 +138,7 @@ def _ensure_compat_fields():
         grid_state["cycle"] = fallback["cycle"]
         grid_state["status"] = "IDLE"
         grid_state["cycle_id"] = 0
+        grid_state["trade_id"] = None
 
 
 def _resolve_key(req):
@@ -165,6 +178,7 @@ def _bot_summary(key, inst):
         "status": inst["status"],
         "paused": inst["paused"],
         "cycle_id": inst.get("cycle_id", 0),
+        "trade_id": inst.get("trade_id"),
         "position": pos_cache if pos_cache else None,
         "active": grid_state.get("active_key") == key,
         "settings": dict(s),
@@ -250,10 +264,12 @@ def api_state():
             "symbol": inst["symbol"] if inst else "",
             "direction": inst["direction"] if inst else "",
             "cycle_id": inst.get("cycle_id", 0) if inst else 0,
+            "trade_id": inst.get("trade_id") if inst else None,
             "settings": dict(inst["settings"]) if inst else {},
             "balance": engine.get_balance(),
             "position": pos_data,
             "cycle": {
+                "trade_id": c.get("trade_id"),
                 "p1": c.get("p1", 0),
                 "base_qty": c.get("base_qty", 0),
                 "safety_levels": c.get("safety_levels", []),
@@ -281,6 +297,7 @@ def api_state():
 def api_chart_data():
     """
     GET /api/chart_data — kline + рівні циклу + ВСІ маркери для символу.
+    Маркери — з markers.json (всі trade_id для цього символу).
     """
     try:
         _auto_active_key()
@@ -317,6 +334,7 @@ def api_chart_data():
             "candles": candles,
             "current_price": live,
             "cycle": {
+                "trade_id": c.get("trade_id"),
                 "p1": c.get("p1", 0),
                 "base_qty": c.get("base_qty", 0),
                 "safety_levels": c.get("safety_levels") or [],
@@ -326,6 +344,9 @@ def api_chart_data():
                 "avg_price": c.get("avg_price", 0),
                 "tp": c.get("tp", 0),
                 "sl": c.get("sl", 0),
+                "entry_ts": c.get("entry_ts", 0),
+                "entry_price": c.get("entry_price", 0),
+                "safety_fills": c.get("safety_fills") or [],
             },
             "markers": all_markers,
         })
@@ -461,6 +482,7 @@ def api_diag():
             "status": inst.get("status"),
             "paused": inst.get("paused"),
             "cycle_id": inst.get("cycle_id"),
+            "trade_id": inst.get("trade_id"),
             "has_p1": bool((inst.get("cycle") or {}).get("p1")),
             "expected_pidx": 2 if inst["direction"] == "SHORT" else 1,
             "actual_pidx": inst.get("actual_pidx"),
