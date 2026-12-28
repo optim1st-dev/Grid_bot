@@ -1,13 +1,9 @@
 """
-app.py — точка входу Flask-додатка Grid Bot Standalone (ТЗ v1.00).
+app.py — точка входу Flask-додатка Grid Bot Standalone.
 
-Містить:
-- app                  — Flask-додаток з blueprint /grid_bot
-- ensure_structure_once — одноразова ініціалізація Диска
-- _startup_thread      — старт engine + account refresh
-- account_refresh_loop — фоновий цикл оновлення балансу
-- ensure_loop_running  — ідемпотентний запуск фону
-- index                — GET / (головна сторінка Grid Bot)
+- app, ensure_structure_once, _startup_thread, account_refresh_loop,
+  ensure_loop_running, index, health
+- додано markers.migrate_from_history() при старті (одноразово)
 """
 
 import time
@@ -20,6 +16,7 @@ from grid_bot.routes import bp as grid_bot_bp
 from grid_bot.state import grid_state, add_grid_log
 from grid_bot.web import render_grid_bot_page
 from grid_bot import engine as grid_engine
+from grid_bot import markers as grid_markers
 
 app = Flask(__name__)
 app.register_blueprint(grid_bot_bp)
@@ -33,10 +30,7 @@ _loop_lock = threading.Lock()
 
 
 def ensure_structure_once():
-    """
-    Одноразова ініціалізація структури Google Диска.
-    Ідемпотентна (флаг + lock).
-    """
+    """Одноразова ініціалізація структури Google Диска."""
     global _structure_inited
     if _structure_inited:
         return
@@ -66,9 +60,7 @@ def ensure_structure_once():
 
 
 def account_refresh_loop():
-    """
-    Нескінченний цикл оновлення балансу акаунта (кожні 10 с).
-    """
+    """Фоновий цикл оновлення балансу (кожні 10 с)."""
     while True:
         try:
             core_account.update_account_info()
@@ -78,13 +70,15 @@ def account_refresh_loop():
 
 
 def _startup_thread():
-    """
-    Виконується один раз при старті:
-    1. Ініціалізація Диска.
-    2. Запуск engine.
-    3. Запуск account_refresh_loop.
-    """
+    """Виконується один раз при старті: Диск → engine → account."""
     ensure_structure_once()
+
+    # одноразова міграція історії у маркери
+    try:
+        grid_markers.migrate_from_history()
+    except Exception as e:
+        add_grid_log(f"Помилка міграції маркерів: {e}", "system")
+
     grid_engine.ensure_engine_started()
 
     global _account_loop_started
@@ -95,10 +89,7 @@ def _startup_thread():
 
 
 def ensure_loop_running():
-    """
-    Ідемпотентний запуск фону (engine + account_refresh_loop).
-    Викликається при першому запиті до будь-якого маршруту.
-    """
+    """Ідемпотентний запуск фону."""
     global _loop_started
     if not _loop_started:
         with _loop_lock:
@@ -109,14 +100,12 @@ def ensure_loop_running():
 
 @app.route("/")
 def index():
-    """GET / — головна сторінка Grid Bot."""
     ensure_loop_running()
     return render_grid_bot_page(grid_state)
 
 
 @app.route("/health")
 def health():
-    """GET /health — простий health-check для Render/cron-job.org."""
     return jsonify({"ok": True, "ts": int(time.time())})
 
 
