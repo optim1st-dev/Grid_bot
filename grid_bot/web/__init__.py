@@ -1,11 +1,13 @@
 """
 grid_bot/web/__init__.py — повний рендер сторінки Grid Bot.
 
-- Маркери (OPEN/SAFETY/CLOSE) малюються з currentData.markers на overlay-canvas
-  у точних точках (час, ціна). Дані — з журналу markers.json (біржа).
-- Кнопка «🔵 Маркери» показує/ховає всі маркери.
-- P1 лінія прибрана з графіка (маркер OPEN її замінює).
-- Live line відсутня.
+v1.08:
+- картка бота показує trade_id (унікальний id) замість cycle_id
+- у верхній панелі «Цикл:» — trade_id
+- активний бот: header з trade_id
+- історія: колонка «Trade ID» (замість «Цикл»)
+- решта: маркери OPEN/SAFETY/CLOSE на canvas, кнопка 🔵 Маркери,
+  fullscreen, тултіп UTC, P1 і Live лінії прибрані
 """
 
 from grid_bot.web.account_bar import render_block_account
@@ -115,6 +117,7 @@ def render_grid_bot_page(state: dict) -> str:
   .bot-btn { padding: 4px 8px; font-size: 11px; min-width: 28px; }
   .bot-settings { font-size: 11px; color: #a8b0c2; margin-top: 5px; padding: 5px 7px; background: #131826; border: 1px solid #262b38; border-radius: 5px; line-height: 1.55; }
   .bot-settings b { color: #e1e3ea; font-weight: 600; }
+  .trade-id { font-family: monospace; font-size: 11px; color: #7db4ff; }
 
   .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
   .stat-box { background: #0f131a; border: 1px solid #262b38; border-radius: 8px; padding: 9px; }
@@ -332,7 +335,7 @@ function toggleChartFullscreen() {
   }, 80);
 }
 
-// ===== Overlay canvas для точних маркерів (час + ціна) =====
+// ===== Overlay canvas для точних маркерів =====
 
 function ensureOverlayCanvas() {
   if (!overlayCanvas) {
@@ -578,7 +581,7 @@ function drawChart(data) {
 
   const lines = [];
 
-  // P1 лінія прибрана — її роль виконує маркер OPEN на графіку.
+  // P1 лінія прибрана (її замінює маркер OPEN).
 
   if (avgPrice > 0 && Math.abs(avgPrice - entryPrice) > 1e-6) {
     lines.push({
@@ -649,17 +652,18 @@ function drawChart(data) {
   requestAnimationFrame(drawOverlayMarkers);
 }
 
-function applyActiveBotHeader(key, symbol, direction) {
+function applyActiveBotHeader(key, symbol, direction, trade_id) {
   const el = document.getElementById('activeBotInfo');
   if (!el) return;
   const dirColor = direction === 'LONG' ? '#089981' : '#f23645';
   const sym = escapeHtml(symbol || '—');
   const dir = escapeHtml(direction || '');
+  const tid = trade_id ? '<div style="margin-top:4px;font-family:monospace;font-size:11px;color:#7db4ff;">' + escapeHtml(trade_id) + '</div>' : '';
   el.innerHTML =
     '<div style="color:#8c93a3;margin-bottom:3px;">Активний бот:</div>' +
     '<div style="font-size:14px;font-weight:bold;color:#fff;">' +
     sym + ' <span style="color:' + dirColor + ';">' + dir + '</span>' +
-    '</div>';
+    '</div>' + tid;
 }
 
 function applySettingsToForm(s) {
@@ -758,6 +762,10 @@ function renderBotList(bots, activeKey, loading) {
         ' · PnL <b style="color:' + ((Number(pos.pnl) || 0) >= 0 ? '#089981' : '#f23645') + ';">' + escapeHtml(String(pos.pnl)) + '$</b>'
       : '';
 
+    const tradeLabel = b.trade_id
+      ? '<span class="trade-id">' + escapeHtml(b.trade_id) + '</span>'
+      : '<span style="color:#5a6478;">—</span>';
+
     return `
       <div class="${cls}" onclick="selectBot('${b.key}')">
         <div class="bot-line">
@@ -766,7 +774,7 @@ function renderBotList(bots, activeKey, loading) {
         </div>
         <div class="bot-settings">${renderBotSettingsLine(b)}</div>
         <div class="bot-line">
-          <span class="bot-meta">Цикл: ${b.cycle_id || 0}${posStr}</span>
+          <span class="bot-meta">Trade: ${tradeLabel}${posStr}</span>
           <div class="bot-btns" onclick="event.stopPropagation()">
             <button type="button" class="bot-btn btn-green" onclick="botStart('${b.key}')">▶</button>
             <button type="button" class="bot-btn btn-gray" onclick="botPause('${b.key}')">⏸</button>
@@ -791,12 +799,12 @@ async function refreshState() {
     document.getElementById('accPosition').innerText = data.position ? (data.position.size + ' @ ' + data.position.avg) : '—';
     document.getElementById('accPnl').innerText = data.position ? (data.position.pnl + '$') : '—';
     document.getElementById('accStatus').innerText = data.status;
-    document.getElementById('accCycle').innerText = data.cycle_id;
+    document.getElementById('accCycle').innerText = data.trade_id || ('#' + (data.cycle_id || 0));
 
     const activeKeyNow = data.active_key || null;
     if (window._lastActiveKey !== activeKeyNow) {
       window._lastActiveKey = activeKeyNow;
-      applyActiveBotHeader(data.key, data.symbol, data.direction);
+      applyActiveBotHeader(data.key, data.symbol, data.direction, data.trade_id);
       applySettingsToForm(data.settings || {});
     }
 
@@ -828,7 +836,7 @@ async function refreshState() {
       } else {
         hb.innerHTML = hist.slice().reverse().map(h => `
           <tr>
-            <td>${h.cycle_id}</td>
+            <td><span class="trade-id">${escapeHtml(h.trade_id || ('#' + (h.cycle_id || 0)))}</span></td>
             <td>${escapeHtml(h.symbol || '')}</td>
             <td>${escapeHtml(h.direction || '')}</td>
             <td>${h.p1}</td>
@@ -918,14 +926,14 @@ async function botStop(key) {
 }
 
 async function botDelete(key) {
-  if (!confirm('Видалити бота ' + key + '? (тільки якщо IDLE)')) return;
+  if (!confirm('Видалити бота ' + key + '? (тільки якщо IDLE або PAUSED)')) return;
   const data = await apiFetch(GRID_BASE + '/api/bot/delete', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ key: key })
   });
   if (!data.ok) {
-    alert('Не вдалося видалити. Можливо, бот не в стані IDLE.');
+    alert('Не вдалося видалити. Можливо, бот не в стані IDLE або PAUSED.');
     return;
   }
   location.reload();
