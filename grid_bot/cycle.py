@@ -1,11 +1,9 @@
 """
 grid_bot/cycle.py — життєвий цикл одного інстансу Grid Bot.
 
-- sync_timestamps_from_execs: тягне реальні execTime/execPrice з Bybit
-  (без фільтра positionIdx, щоб не втратити виконання в demo).
-- build_grid_after_base більше не ставить фейковий now(): якщо sync не
-  знайшов exec — лишає як є, щоб не затирати.
-- лог при синхронізації entry_ts.
+Записує OPEN / SAFETY / CLOSE маркери в markers.json (з даних біржі).
+determine_close_reason_typed → "TP" | "SL" | "UNKNOWN".
+entry_ts/entry_price завжди з позиції (createdTime, avgPrice).
 """
 
 import time
@@ -15,6 +13,7 @@ from grid_bot import calc
 from grid_bot import exchange
 from grid_bot import safety
 from grid_bot import storage
+from grid_bot import markers as markers_mod
 
 BASE_FILL_TIMEOUT_SEC = 60
 
@@ -35,6 +34,102 @@ def _base_side(inst):
 
 def _close_side(inst):
     return "Buy" if inst["direction"] == "SHORT" else "Sell"
+
+
+def _cycle_started_ms(inst):
+    c = inst.get("cycle") or {}
+    sa = float(c.get("started_at") or 0)
+    return int(sa * 1000) if sa > 0 else 0
+
+
+def _record_open_marker(key, inst, pos):
+    """Записує OPEN маркер з createdTime позиції і avgPrice."""
+    if not pos:
+        return
+    c = inst["cycle"]
+    cyc_id = int(inst.get("cycle_id") or 0)
+    direction = inst.get("direction") or "SHORT"
+    created_ms = int(pos.get("createdTime", 0) or 0)
+    ts = created_ms // 1000 if created_ms > 0 else int(time.time())
+    price = float(pos.get("avgPrice", 0) or 0)
+    if price <= 0:
+        return
+    size = float(pos.get("size", 0) or 0)
+    sym = inst["symbol"]
+
+    markers_mod.append_marker({
+        "id": f"{key}|OPEN|{cyc_id}",
+        "key": key,
+        "symbol": sym,
+        "type": "OPEN",
+        "ts": ts,
+        "price": price,
+        "qty": size,
+        "direction": direction,
+        "cycle_id": cyc_id,
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    c["entry_ts"] = ts
+    c["entry_price"] = price
+
+
+def _record_safety_marker(key, inst, sf_idx, exec_obj=None):
+    """Записує SAFETY маркер (час з execTime, ціна з execPrice)."""
+    c = inst["cycle"]
+    cyc_id = int(inst.get("cycle_id") or 0)
+    direction = inst.get("direction") or "SHORT"
+    sym = inst["symbol"]
+    slv = c.get("safety_levels") or []
+    sq = c.get("safety_qtys") or []
+    if sf_idx >= len(slv):
+        return
+    price = float(slv[sf_idx])
+    qty = float(sq[sf_idx]) if sf_idx < len(sq) else 0
+    ts = 0
+    if exec_obj:
+        try:
+            ts = int(exec_obj.get("execTime", 0)) // 1000
+            price = float(exec_obj.get("execPrice", price) or price)
+            qty = float(exec_obj.get("execQty", qty) or qty)
+        except Exception:
+            pass
+    if ts <= 0:
+        return
+
+    markers_mod.append_marker({
+        "id": f"{key}|SAFETY|{cyc_id}|{sf_idx}",
+        "key": key,
+        "symbol": sym,
+        "type": "SAFETY",
+        "ts": ts,
+        "price": price,
+        "qty": qty,
+        "direction": direction,
+        "safety_idx": sf_idx,
+        "cycle_id": cyc_id,
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+
+
+def _record_close_marker(key, inst, ts, price, reason, pnl=None):
+    """Записує CLOSE маркер."""
+    cyc_id = int(inst.get("cycle_id") or 0)
+    sym = inst["symbol"]
+    if ts <= 0 or price <= 0:
+        return
+
+    markers_mod.append_marker({
+        "id": f"{key}|CLOSE|{cyc_id}",
+        "key": key,
+        "symbol": sym,
+        "type": "CLOSE",
+        "ts": int(ts),
+        "price": float(price),
+        "reason": reason,
+        "pnl": pnl,
+        "cycle_id": cyc_id,
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
 
 
 def _find_position_with_fallback(sym, pidx, key=""):
@@ -85,17 +180,28 @@ def _find_base_open(orders, c, inst):
     return False
 
 
-def _find_base_exec(execs, c, inst):
+def _find_base_exec(execs, c, inst, min_ts_ms=0):
     base_side = _base_side(inst)
     bq = float(c.get("base_qty", 0))
     base_oid = c.get("base_order_id")
-    if base_oid:
-        for ex in execs:
-            if ex.get("orderId") == base_oid:
-                return ex
+    for ex in execs:
+        try:
+            et = int(ex.get("execTime", 0))
+        except Exception:
+            et = 0
+        if min_ts_ms and et < min_ts_ms:
+            continue
+        if base_oid and ex.get("orderId") == base_oid:
+            return ex
     if bq <= 0:
         return None
     for ex in execs:
+        try:
+            et = int(ex.get("execTime", 0))
+        except Exception:
+            et = 0
+        if min_ts_ms and et < min_ts_ms:
+            continue
         if ex.get("side") != base_side:
             continue
         try:
@@ -105,91 +211,6 @@ def _find_base_exec(execs, c, inst):
         except Exception:
             pass
     return None
-
-
-def sync_timestamps_from_execs(key, inst):
-    """
-    Синхронізує entry_ts / entry_price / safety_fills з реальних executions Bybit.
-    Викликається в build_grid_after_base і recovery.
-    """
-    c = inst["cycle"]
-    sym = inst["symbol"]
-    # position_idx=None — беремо всі виконання по символу, щоб demo не втратив їх через порожній positionIdx
-    try:
-        execs = exchange.get_executions(sym, limit=100, position_idx=None, key=key)
-    except Exception:
-        return
-    if not execs:
-        return
-
-    old_ts = c.get("entry_ts", 0)
-    old_price = c.get("entry_price", 0)
-
-    base_ex = _find_base_exec(execs, c, inst)
-    if base_ex:
-        et = int(base_ex.get("execTime", 0)) // 1000
-        ep = float(base_ex.get("execPrice", 0) or 0)
-        if et > 0:
-            c["entry_ts"] = et
-        if ep > 0:
-            c["entry_price"] = ep
-        if et > 0 and (et != old_ts or abs(ep - old_price) > 1e-9):
-            add_grid_log(
-                f"[{key}] Синхронізовано вхід з біржі: {et} @ {ep:.4f} "
-                f"(було {old_ts} @ {old_price:.4f})",
-                "recovery", key
-            )
-
-    filled = list(c.get("filled_safety") or [])
-    if filled:
-        base_side = _base_side(inst)
-        slv = c.get("safety_levels") or []
-        sq = c.get("safety_qtys") or []
-        ids = c.get("safety_order_ids") or []
-        existing_sf = {sf.get("i"): sf for sf in (c.get("safety_fills") or []) if isinstance(sf, dict)}
-        new_sf_map = dict(existing_sf)
-        changed_sf = False
-
-        for i in filled:
-            cur = new_sf_map.get(i)
-            if cur and cur.get("ts", 0) > 0:
-                continue
-            oid = ids[i] if i < len(ids) else None
-            lv = float(slv[i]) if i < len(slv) else 0
-            q = float(sq[i]) if i < len(sq) else 0
-            match = None
-            if oid:
-                for ex in execs:
-                    if ex.get("orderId") == oid:
-                        match = ex
-                        break
-            if not match and lv > 0 and q > 0:
-                for ex in execs:
-                    if ex.get("side") != base_side:
-                        continue
-                    try:
-                        ep = float(ex.get("execPrice", 0))
-                        eq = float(ex.get("execQty", 0))
-                        if abs(ep - lv) / max(lv, 1e-9) <= 0.002 and abs(eq - q) <= max(1e-6, q * 0.1):
-                            match = ex
-                            break
-                    except Exception:
-                        pass
-            if match:
-                new_sf_map[i] = {
-                    "i": i,
-                    "ts": int(match.get("execTime", 0)) // 1000,
-                    "price": float(match.get("execPrice", lv) or lv),
-                    "qty": float(match.get("execQty", q) or q),
-                }
-                changed_sf = True
-
-        if changed_sf:
-            c["safety_fills"] = [new_sf_map[k] for k in sorted(new_sf_map.keys())]
-            add_grid_log(
-                f"[{key}] Синхронізовано safety_fills: {c['safety_fills']}",
-                "recovery", key
-            )
 
 
 def start_new_cycle_for(key, inst):
@@ -228,7 +249,6 @@ def start_new_cycle_for(key, inst):
         return False
 
     exchange.set_leverage(sym, s["leverage"], key=key)
-    exchange.set_margin_mode(sym, s["margin_mode"], key=key)
 
     p1 = calc.round_price(price, inst["tick_size"])
     safety_levels = calc.calc_safety_levels(p1, s["step_pct"], s["safety_count"], inst["tick_size"], d)
@@ -249,9 +269,6 @@ def start_new_cycle_for(key, inst):
         "cycle", key
     )
 
-    entry_ts_init = 0
-    entry_price_init = 0.0
-
     if s["base_order_type"] == "Market":
         order_id = exchange.place_market_order(sym, base_side, base_qty, position_idx=pidx, key=key)
         if not order_id:
@@ -268,30 +285,6 @@ def start_new_cycle_for(key, inst):
         p1 = float(pos.get("avgPrice", p1))
         base_filled = True
         engine.cache_position(inst, key, pos)
-
-        entry_ts_init = int(time.time())
-        entry_price_init = p1
-        try:
-            execs0 = exchange.get_executions(sym, limit=10, position_idx=None, key=key)
-            bex = None
-            for ex in execs0:
-                if ex.get("orderId") == order_id:
-                    bex = ex
-                    break
-            if not bex:
-                for ex in execs0:
-                    if ex.get("side") == base_side:
-                        bex = ex
-                        break
-            if bex:
-                et0 = int(bex.get("execTime", 0)) // 1000
-                ep0 = float(bex.get("execPrice", 0) or 0)
-                if et0 > 0:
-                    entry_ts_init = et0
-                if ep0 > 0:
-                    entry_price_init = ep0
-        except Exception:
-            pass
     else:
         limit_price = s["base_limit_price"] if s["base_limit_price"] > 0 else p1
         limit_price = calc.round_price(limit_price, inst["tick_size"])
@@ -330,8 +323,8 @@ def start_new_cycle_for(key, inst):
         "paused": False,
         "wait_started": 0 if base_filled else time.time(),
         "started_at": time.time(),
-        "entry_ts": entry_ts_init if base_filled else 0,
-        "entry_price": entry_price_init if base_filled else 0.0,
+        "entry_ts": 0,
+        "entry_price": 0.0,
         "safety_fills": [],
     }
 
@@ -365,8 +358,13 @@ def build_grid_after_base(key, inst):
         sym, sl=c["sl"] if c["sl"] else None, tp=c["tp"], position_idx=pidx, key=key
     )
 
-    # синхронізувати реальні часи/ціни з executions (виправляє старі цикли)
-    sync_timestamps_from_execs(key, inst)
+    # OPEN маркер з позиції (createdTime + avgPrice)
+    try:
+        pos_now = exchange.get_position(sym, position_idx=pidx, key=key)
+    except Exception:
+        pos_now = None
+    if pos_now:
+        _record_open_marker(key, inst, pos_now)
 
     plan_lines = [f"ПЛАН ЦИКЛУ #{inst['cycle_id']} ({d} {sym}):"]
     plan_lines.append(f"  Base: {c.get('base_qty', 0)} @ {float(c.get('p1', 0)):.4f}")
@@ -398,8 +396,8 @@ def check_position(key, inst):
     pos = exchange.get_position(sym, position_idx=pidx, key=key)
     engine.cache_position(inst, key, pos)
     if pos is None:
-        by_sl = determine_close_reason(inst)
-        on_cycle_closed(key, inst, by_sl=by_sl)
+        reason = determine_close_reason_typed(inst)
+        on_cycle_closed(key, inst, close_reason=reason)
         return
 
     size = float(pos.get("size", 0))
@@ -417,42 +415,31 @@ def check_position(key, inst):
         if len(filled) > len(c["filled_safety"]):
             prev_filled = set(c.get("filled_safety") or [])
             new_indices = [i for i in filled if i not in prev_filled]
+
+            # записати SAFETY маркери з executions (тільки по orderId)
             if new_indices:
-                sf_list = list(c.get("safety_fills") or [])
-                now_ts = int(time.time())
                 try:
                     execs_sf = exchange.get_executions(sym, limit=50, position_idx=None, key=key)
                 except Exception:
                     execs_sf = []
-                base_side_sf = _base_side(inst)
                 ids_sf = c.get("safety_order_ids") or []
+                min_ts_ms = _cycle_started_ms(inst)
                 for ni in new_indices:
-                    lv = float(c["safety_levels"][ni]) if ni < len(c["safety_levels"]) else 0
-                    qv = float(c["safety_qtys"][ni]) if ni < len(c["safety_qtys"]) else 0
                     oid = ids_sf[ni] if ni < len(ids_sf) else None
                     match = None
                     if oid:
                         for ex in execs_sf:
+                            try:
+                                et = int(ex.get("execTime", 0))
+                            except Exception:
+                                et = 0
+                            if min_ts_ms and et < min_ts_ms:
+                                continue
                             if ex.get("orderId") == oid:
                                 match = ex
                                 break
-                    if not match and lv > 0 and qv > 0:
-                        for ex in execs_sf:
-                            if ex.get("side") != base_side_sf:
-                                continue
-                            try:
-                                ep = float(ex.get("execPrice", 0))
-                                eq = float(ex.get("execQty", 0))
-                                if abs(ep - lv) / max(lv, 1e-9) <= 0.002 and abs(eq - qv) <= max(1e-6, qv * 0.1):
-                                    match = ex
-                                    break
-                            except Exception:
-                                pass
-                    sf_ts = int(match.get("execTime", 0)) // 1000 if match else now_ts
-                    sf_price = float(match.get("execPrice", lv) or lv) if match else lv
-                    sf_qty = float(match.get("execQty", qv) or qv) if match else qv
-                    sf_list.append({"i": ni, "ts": sf_ts, "price": sf_price, "qty": sf_qty})
-                c["safety_fills"] = sf_list
+                    if match:
+                        _record_safety_marker(key, inst, ni, match)
 
             c["filled_safety"] = filled
             c["total_qty"] = size
@@ -493,26 +480,8 @@ def check_base_fill(key, inst):
         if not c.get("safety_levels"):
             safety.recalc_safety_levels(inst, key)
 
-        et_new = 0
-        ep_new = 0.0
-        try:
-            execs_bf = exchange.get_executions(sym, limit=30, position_idx=None, key=key)
-            bex = _find_base_exec(execs_bf, c, inst)
-            if bex:
-                et_new = int(bex.get("execTime", 0)) // 1000
-                ep_new = float(bex.get("execPrice", 0) or 0)
-        except Exception:
-            pass
-        if et_new <= 0:
-            et_new = int(time.time())
-        if ep_new <= 0:
-            ep_new = c["avg_price"]
-        c["entry_ts"] = et_new
-        c["entry_price"] = ep_new
-
         add_grid_log(
-            f"[{key}] Базовий ордер виконано: {c['total_qty']} @ {c['avg_price']} "
-            f"(exec {et_new} @ {ep_new})",
+            f"[{key}] Базовий ордер виконано: {c['total_qty']} @ {c['avg_price']}",
             "cycle", key
         )
         build_grid_after_base(key, inst)
@@ -545,14 +514,13 @@ def check_base_fill(key, inst):
 
     execs = exchange.get_executions(sym, limit=30, position_idx=None, key=key)
     base_exec = _find_base_exec(execs, c, inst)
-
     if base_exec:
         add_grid_log(
             f"[{key}] Базовий ліміт виконано, позиції вже немає — фіксуємо закриття циклу",
             "cycle", key
         )
-        by_sl = determine_close_reason(inst)
-        on_cycle_closed(key, inst, by_sl=by_sl)
+        reason = determine_close_reason_typed(inst)
+        on_cycle_closed(key, inst, close_reason=reason)
         return
 
     wait_started = float(c.get("wait_started") or 0)
@@ -569,34 +537,47 @@ def check_base_fill(key, inst):
         storage.delete_cycle(key)
 
 
-def determine_close_reason(inst):
+def determine_close_reason_typed(inst):
+    """
+    Визначає причину закриття: "TP" | "SL" | "UNKNOWN".
+    Порівнює ціну закриття з tp/sl (межа 0.5%).
+    Фільтрує executions по started_at.
+    """
     sym = inst["symbol"]
     c = inst["cycle"]
     pidx = _pidx(inst)
     close_side = _close_side(inst)
-
+    min_ts_ms = _cycle_started_ms(inst)
     try:
         execs = exchange.get_executions(sym, limit=20, position_idx=pidx)
         if not execs:
-            return False
+            return "UNKNOWN"
         for ex in reversed(execs):
+            try:
+                et = int(ex.get("execTime", 0))
+            except Exception:
+                et = 0
+            if min_ts_ms and et < min_ts_ms:
+                continue
             if ex.get("side") == close_side:
                 price = float(ex.get("execPrice", 0))
-                if inst["direction"] == "SHORT":
-                    if c.get("sl") and price >= c["sl"] * 0.995:
-                        return True
-                    if c.get("tp") and price <= c["tp"] * 1.005:
-                        return False
-                    return price > (c.get("avg_price") or price)
-                else:
-                    if c.get("sl") and price <= c["sl"] * 1.005:
-                        return True
-                    if c.get("tp") and price >= c["tp"] * 0.995:
-                        return False
-                    return price < (c.get("avg_price") or price)
+                tp = float(c.get("tp") or 0)
+                sl = float(c.get("sl") or 0)
+                is_short = inst["direction"] == "SHORT"
+                if tp > 0:
+                    if is_short and price <= tp * 1.005:
+                        return "TP"
+                    if not is_short and price >= tp * 0.995:
+                        return "TP"
+                if sl > 0:
+                    if is_short and price >= sl * 0.995:
+                        return "SL"
+                    if not is_short and price <= sl * 1.005:
+                        return "SL"
+                return "UNKNOWN"
     except Exception:
         pass
-    return False
+    return "UNKNOWN"
 
 
 def get_exchange_pnl(sym, direction, since_ts_ms=None, total_qty=None):
@@ -634,7 +615,7 @@ def get_exchange_pnl(sym, direction, since_ts_ms=None, total_qty=None):
         return None
 
 
-def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
+def on_cycle_closed(key, inst, close_reason="TP", since_ts_ms=None):
     from grid_bot import engine
 
     s = inst["settings"]
@@ -662,20 +643,30 @@ def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
         )
 
     pnl_pct = (pnl / balance_start * 100) if balance_start > 0 else 0
-    reason = "SL" if by_sl else "TP"
+    reason = close_reason if close_reason in ("TP", "SL") else "UNKNOWN"
 
     add_grid_log(
-        f"[{key}] Цикл #{inst.get('cycle_id', 0)} закрито по {reason} — "
+        f"[{key}] Цикл #{inst.get('cycle_id', 0)} закрито ({reason}) — "
         f"PnL=${pnl:+.2f} ({pnl_source}), баланс ${balance_start:.2f} → ${balance_end:.2f}",
         "cycle", key
     )
 
     exit_ts = int(time.time())
-    exit_price = float((c.get("tp") if not by_sl else c.get("sl")) or 0)
+    exit_price = float((c.get("tp") if reason == "TP" else c.get("sl")) or 0)
     try:
         execs_c = exchange.get_executions(sym, limit=20, position_idx=pidx)
         close_side_c = _close_side(inst)
-        close_execs = [ex for ex in execs_c if ex.get("side") == close_side_c]
+        min_ts_ms = _cycle_started_ms(inst)
+        close_execs = []
+        for ex in execs_c:
+            try:
+                et = int(ex.get("execTime", 0))
+            except Exception:
+                et = 0
+            if min_ts_ms and et < min_ts_ms:
+                continue
+            if ex.get("side") == close_side_c:
+                close_execs.append(ex)
         if close_execs:
             close_execs.sort(key=lambda ex: int(ex.get("execTime", 0)), reverse=True)
             ce = close_execs[0]
@@ -687,6 +678,9 @@ def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
                 exit_price = ep
     except Exception:
         pass
+
+    # CLOSE маркер
+    _record_close_marker(key, inst, exit_ts, exit_price, reason, pnl=round(pnl, 2))
 
     record = {
         "key": key,
@@ -753,7 +747,7 @@ def on_cycle_closed(key, inst, by_sl=False, since_ts_ms=None):
 
     storage.delete_cycle(key)
 
-    if by_sl:
+    if reason == "SL":
         inst["status"] = "PAUSED"
         inst["paused"] = True
     else:
