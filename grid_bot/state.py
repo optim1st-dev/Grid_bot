@@ -3,15 +3,19 @@ grid_bot/state.py — глобальний стан Grid Bot, дефолти, л
 
 Містить:
 - grid_state              — глобальний словник стану
-- DEFAULT_SETTINGS        — дефолти налаштувань (без oco_off)
+- DEFAULT_SETTINGS        — дефолти налаштувань
 - DEFAULT_STATS           — дефолти агрегату статистики
-- DEFAULT_CYCLE           — дефолти циклу (+ entry_ts, entry_price, safety_fills)
+- DEFAULT_CYCLE           — дефолти циклу (+ entry_ts, entry_price, safety_fills, trade_id)
 - LOGS_FLUSH_SEC          — інтервал збереження логів (15 с)
 - LOGS_LIMIT              — максимум записів у буфері (300)
 - split_key(key)          — "SOLUSDT_SHORT" → ("SOLUSDT", "SHORT")
 - new_instance(key, settings) — конструктор інстансу
 - get_instance(key)       — отримати інстанс за ключем
 - add_grid_log(msg, category, key) — додати запис у журнал
+
+v1.06: додано trade_id — унікальний ідентифікатор торгівлі формату
+       {KEY}_NNNNNN (генерується в markers.get_next_trade_id).
+       Використовується замість cycle_id для маркерів і history.
 """
 
 import time
@@ -43,7 +47,7 @@ grid_state = {
     "history": [],
 }
 
-# Дефолти налаштувань (без oco_off — OCO прибрано в v1.00)
+# Дефолти налаштувань
 DEFAULT_SETTINGS = {
     "direction": "SHORT",
     "leverage": 10,
@@ -78,6 +82,7 @@ DEFAULT_STATS = {
 # Дефолти циклу
 DEFAULT_CYCLE = {
     "cycle_id": 0,
+    "trade_id": None,          # унікальний id торгівлі: {KEY}_NNNNNN
     "direction": "SHORT",
     "p1": 0.0,
     "base_qty": 0.0,
@@ -96,7 +101,7 @@ DEFAULT_CYCLE = {
     "paused": True,
     "wait_started": 0,
     "started_at": 0,
-    # v1.02: для маркерів на графіку
+    # для маркерів на графіку
     "entry_ts": 0,
     "entry_price": 0.0,
     "safety_fills": [],
@@ -119,7 +124,18 @@ def split_key(key: str):
 
 
 def new_instance(key: str, settings: dict = None) -> dict:
-    """Створює новий інстанс бота."""
+    """
+    Створює новий інстанс бота.
+
+    Структура:
+    - key, symbol, direction
+    - settings (злиті з DEFAULT_SETTINGS)
+    - cycle (копія DEFAULT_CYCLE)
+    - cycle_id, trade_id
+    - status, paused
+    - tick_size, qty_step (дефолти, оновляться з інструментів)
+    - actual_pidx, last_price, position_cache, position_cache_ts
+    """
     sym, direction = split_key(key)
     direction = direction or "SHORT"
 
@@ -130,6 +146,7 @@ def new_instance(key: str, settings: dict = None) -> dict:
         "settings": deepcopy(DEFAULT_SETTINGS),
         "cycle": deepcopy(DEFAULT_CYCLE),
         "cycle_id": 0,
+        "trade_id": None,
         "status": "IDLE",
         "paused": True,
         "trailing_until": 0,
@@ -159,7 +176,11 @@ def get_instance(key: str):
 
 
 def add_grid_log(msg: str, category: str = "system", key: str = ""):
-    """Додає запис у журнал подій Grid Bot."""
+    """
+    Додає запис у журнал подій Grid Bot.
+    Пише на початок grid_state["logs"]. Обрізає до LOGS_LIMIT.
+    Ставить logs_dirty=True.
+    """
     grid_state["logs"].insert(0, {
         "time": time.strftime("%H:%M:%S"),
         "category": category,
