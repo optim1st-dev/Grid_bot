@@ -1,9 +1,11 @@
 """
 grid_bot/web/__init__.py — повний рендер сторінки Grid Bot.
 
-Прибрано цінову лінію Live (і ярлик, і білу пунктирну лінію) — це була лише
-візуалізація поточної ціни. На осі залишається кольоровий ярлик останньої
-свічки (lastValueVisible у candleSeries), який показує close і колір напрямку.
+- Маркери (OPEN/SAFETY/CLOSE) малюються з currentData.markers на overlay-canvas
+  у точних точках (час, ціна). Дані — з журналу markers.json (біржа).
+- Кнопка «🔵 Маркери» показує/ховає всі маркери.
+- P1 лінія прибрана з графіка (маркер OPEN її замінює).
+- Live line відсутня.
 """
 
 from grid_bot.web.account_bar import render_block_account
@@ -152,6 +154,7 @@ let latestLogs = [];
 window._gridLoading = false;
 window._lastActiveKey = undefined;
 window._chartKey = null;
+window._showMarkers = true;
 let overlayCanvas = null;
 let resizeObserver = null;
 
@@ -361,7 +364,7 @@ function timeToXPrecise(tsSec) {
   const last = times[times.length - 1];
   if (t < first) return null;
   const avgStep = times.length > 1 ? (last - first) / (times.length - 1) : 60;
-  if (t > last + avgStep) return null;
+  if (t > last + avgStep * 2) return null;
 
   let lo = 0, hi = times.length - 1;
   while (lo < hi) {
@@ -463,43 +466,49 @@ function drawOverlayMarkers() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
 
-  const c = currentData.cycle || {};
-  const dir = currentData.direction || "SHORT";
-  const safetyFills = c.safety_fills || [];
-  const entryTs = Number(c.entry_ts || 0);
-  const entryPrice = Number(c.entry_price || c.p1 || 0);
+  if (!window._showMarkers) return;
 
-  if (entryTs > 0 && entryPrice > 0) {
-    const x = timeToXPrecise(entryTs);
-    const y = priceToYPrecise(entryPrice);
-    if (x !== null && y !== null) {
+  const markers = currentData.markers || [];
+  markers.forEach(m => {
+    if (!m || !m.ts || !m.price) return;
+    const x = timeToXPrecise(m.ts);
+    const y = priceToYPrecise(m.price);
+    if (x === null || y === null) return;
+
+    if (m.type === 'OPEN') {
       const r = 7;
-      if (dir === 'LONG') drawTriangleUp(ctx, x, y, r, '#3b82f6', '#ffffff');
+      if ((m.direction || '').toUpperCase() === 'LONG') drawTriangleUp(ctx, x, y, r, '#3b82f6', '#ffffff');
       else drawTriangleDown(ctx, x, y, r, '#3b82f6', '#ffffff');
-    }
-  }
-
-  safetyFills.forEach(sf => {
-    if (!sf || !sf.ts || !sf.price) return;
-    const x = timeToXPrecise(sf.ts);
-    const y = priceToYPrecise(sf.price);
-    if (x !== null && y !== null) {
+    } else if (m.type === 'SAFETY') {
       const r = 5;
-      if (dir === 'LONG') drawTriangleUp(ctx, x, y, r, '#f59e0b', null);
+      if ((m.direction || '').toUpperCase() === 'LONG') drawTriangleUp(ctx, x, y, r, '#f59e0b', null);
       else drawTriangleDown(ctx, x, y, r, '#f59e0b', null);
+    } else if (m.type === 'CLOSE') {
+      const r = 8;
+      const reason = String(m.reason || '').toUpperCase();
+      if (reason === 'TP') {
+        drawCircleWithText(ctx, x, y, r, '#089981', '#ffffff', '$', '#ffffff');
+      } else if (reason === 'SL') {
+        drawCircleWithText(ctx, x, y, r, '#f23645', '#ffffff', '✕', '#ffffff');
+      } else {
+        drawCircleWithText(ctx, x, y, r, '#6c7588', '#ffffff', '?', '#ffffff');
+      }
     }
   });
+}
 
-  const le = currentData.last_exit;
-  if (le && le.ts && le.price) {
-    const x = timeToXPrecise(le.ts);
-    const y = priceToYPrecise(le.price);
-    if (x !== null && y !== null) {
-      const isTP = String(le.reason || '').toUpperCase() === 'TP';
-      const r = 8;
-      drawCircleWithText(ctx, x, y, r, isTP ? '#089981' : '#f23645', '#ffffff', isTP ? '$' : '✕', '#ffffff');
-    }
-  }
+function toggleMarkers() {
+  window._showMarkers = !window._showMarkers;
+  try { localStorage.setItem('grid_show_markers', window._showMarkers ? '1' : '0'); } catch (e) {}
+  updateMarkersBtn();
+  drawOverlayMarkers();
+}
+
+function updateMarkersBtn() {
+  const btn = document.getElementById('chartMarkersBtn');
+  if (!btn) return;
+  btn.innerText = window._showMarkers ? '🔵 Маркери' : '⚪ Маркери';
+  btn.className = window._showMarkers ? 'btn-blue' : 'btn-gray';
 }
 
 function drawChart(data) {
@@ -561,7 +570,6 @@ function drawChart(data) {
   clearPriceLines();
 
   const c = data.cycle || {};
-  const dir = data.direction || "SHORT";
   const filledSet = new Set(c.filled_safety || []);
   const activeSet = new Set(c.active_safety_indices || []);
   const entryPrice = Number(c.entry_price || c.p1 || 0);
@@ -570,16 +578,7 @@ function drawChart(data) {
 
   const lines = [];
 
-  if (entryPrice > 0) {
-    lines.push({
-      price: entryPrice,
-      color: "#3b82f6",
-      lineWidth: 2,
-      lineStyle: 0,
-      axisLabelVisible: true,
-      title: "P1"
-    });
-  }
+  // P1 лінія прибрана — її роль виконує маркер OPEN на графіку.
 
   if (avgPrice > 0 && Math.abs(avgPrice - entryPrice) > 1e-6) {
     lines.push({
@@ -622,8 +621,6 @@ function drawChart(data) {
 
   if (c.tp) lines.push({ price: c.tp, color: "#089981", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "TP" });
   if (c.sl) lines.push({ price: c.sl, color: "#f23645", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "SL" });
-
-  // Live priceLine прибрано — див. docstring вище.
 
   lines.forEach(l => {
     const pl = candleSeries.createPriceLine(l);
@@ -1004,6 +1001,12 @@ window.addEventListener('resize', () => {
 });
 
 window.addEventListener('load', () => {
+  try {
+    window._showMarkers = localStorage.getItem('grid_show_markers') !== '0';
+  } catch (e) {
+    window._showMarkers = true;
+  }
+  updateMarkersBtn();
   pollState();
   setInterval(loadChart, 5000);
   loadChart();
