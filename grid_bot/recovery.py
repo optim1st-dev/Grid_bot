@@ -1,10 +1,8 @@
 """
-grid_bot/recovery.py — відновлення стану після рестарту Render або обриву зв'язку.
+grid_bot/recovery.py — відновлення стану після рестарту.
 
-v1.04:
-- Case A: не ставить fake ts=0 у safety_fills; викликає cycle.sync_timestamps_from_execs
-  (реальні execTime/execPrice з get_executions для входу і safety)
-- якщо entry_ts був фейковий (20:18) — sync перезапише реальним часом виконання
+Case A: записує OPEN маркер (якщо немає) і SAFETY маркери для вже заповнених safety.
+determine_close_reason_typed → close_reason у on_cycle_closed.
 """
 
 import time
@@ -81,7 +79,6 @@ def recover_all():
                 c["avg_price"] = avg
                 c["base_filled"] = True
 
-                # 1) filled_safety по розміру позиції
                 filled = []
                 base_qty_c = float(c.get("base_qty") or 0)
                 safety_qtys_c = c.get("safety_qtys") or []
@@ -95,10 +92,10 @@ def recover_all():
                             break
                 c["filled_safety"] = filled
 
-                # v1.04: реальні часи/ціни entry+safety з Bybit executions
-                cycle.sync_timestamps_from_execs(k, inst)
+                # OPEN маркер з позиції
+                cycle._record_open_marker(k, inst, pos)
 
-                # 2) Зіставити з відкритими лімітними ордерами на біржі
+                # Зіставити з відкритими ордерами
                 orders = exchange.get_open_orders(sym, position_idx=pidx, key=k)
                 safety_levels_c = c.get("safety_levels") or []
                 safety_ids_saved = c.get("safety_order_ids") or []
@@ -157,6 +154,22 @@ def recover_all():
                 c["safety_order_ids"] = new_safety_ids
                 c["active_safety_indices"] = active
 
+                # SAFETY маркери для заповнених (тільки по orderId)
+                if filled:
+                    try:
+                        execs_sf = exchange.get_executions(sym, limit=100, position_idx=None, key=k)
+                    except Exception:
+                        execs_sf = []
+                    ids_sf = c.get("safety_order_ids") or []
+                    for i in filled:
+                        oid = ids_sf[i] if i < len(ids_sf) else None
+                        if not oid:
+                            continue
+                        for ex in execs_sf:
+                            if ex.get("orderId") == oid:
+                                cycle._record_safety_marker(k, inst, i, ex)
+                                break
+
                 inst["status"] = "RUNNING"
                 add_grid_log(
                     f"[{k}] Відновлено активний цикл: size={size}, avg={avg}, "
@@ -169,15 +182,14 @@ def recover_all():
 
             was_filled = bool(c.get("base_filled")) or float(c.get("total_qty", 0)) > 0
             if was_filled:
-                by_sl = cycle.determine_close_reason(inst)
+                reason = cycle.determine_close_reason_typed(inst)
                 add_grid_log(
-                    f"[{k}] Позицію закрито, поки бот не працював "
-                    f"({'SL' if by_sl else 'TP'}) — фіксуємо результат і скидаємо цикл",
+                    f"[{k}] Позицію закрито, поки бот не працював ({reason}) — фіксуємо результат",
                     "recovery", k
                 )
                 started_at = float(c.get("started_at") or 0)
                 since_ts_ms = int(started_at * 1000) if started_at > 0 else None
-                cycle.on_cycle_closed(k, inst, by_sl=by_sl, since_ts_ms=since_ts_ms)
+                cycle.on_cycle_closed(k, inst, close_reason=reason, since_ts_ms=since_ts_ms)
                 continue
 
             orders = exchange.get_open_orders(sym, position_idx=pidx, key=k)
@@ -192,14 +204,14 @@ def recover_all():
             execs = exchange.get_executions(sym, limit=30, position_idx=pidx, key=k)
             base_exec = cycle._find_base_exec(execs, c, inst)
             if base_exec:
-                by_sl = cycle.determine_close_reason(inst)
+                reason = cycle.determine_close_reason_typed(inst)
                 add_grid_log(
-                    f"[{k}] Базовий ордер виконано, позиції немає — фіксуємо закриття циклу",
+                    f"[{k}] Базовий ордер виконано, позиції немає ({reason}) — фіксуємо закриття",
                     "recovery", k
                 )
                 started_at = float(c.get("started_at") or 0)
                 since_ts_ms = int(started_at * 1000) if started_at > 0 else None
-                cycle.on_cycle_closed(k, inst, by_sl=by_sl, since_ts_ms=since_ts_ms)
+                cycle.on_cycle_closed(k, inst, close_reason=reason, since_ts_ms=since_ts_ms)
                 continue
 
             add_grid_log(
