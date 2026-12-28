@@ -2,8 +2,7 @@
 grid_bot/engine.py — оркестрація Grid Bot.
 
 Містить:
-- константи MAX_ACTIVE_BOTS, INACTIVE_STATUSES, BASE_FILL_TIMEOUT_SEC,
-  RECOVERY_RETRY_INTERVAL_SEC, RECOVERY_MAX_RETRIES
+- константи MAX_ACTIVE_BOTS, INACTIVE_STATUSES, BASE_FILL_TIMEOUT_SEC
 - хелпери get_balance, get_price, pidx, base_side, close_side, count_active
 - cache_position, persist_cycle, load_cycle_into_instance
 - ensure_instance_loaded
@@ -13,6 +12,13 @@ grid_bot/engine.py — оркестрація Grid Bot.
 - flush_logs
 - engine_loop
 - ensure_engine_started
+
+v1.07:
+- ensure_instance_loaded: відновлює trade_id з cycle у inst (для UI)
+- persist_cycle: trade_id зберігається разом з cycle (автоматично, бо він у cycle)
+- start_instance: IDLE і PAUSED обробляються однаково — старт нового циклу
+  (з генерацією нового trade_id у cycle.start_new_cycle_for)
+- count_active: не рахує PAUSED
 """
 
 import time
@@ -52,7 +58,7 @@ def get_price(symbol):
 
 
 def pidx(inst):
-    """Повертає positionIdx: actual_pidx з біржі або 2 (SHORT) / 1 (LONG)."""
+    """positionIdx: actual_pidx з біржі або 2 (SHORT) / 1 (LONG)."""
     actual = inst.get("actual_pidx")
     if actual is not None:
         try:
@@ -73,18 +79,15 @@ def close_side(inst):
 
 
 def count_active():
-    """Кількість активних ботів (не IDLE)."""
+    """Кількість активних ботів (не IDLE і не PAUSED)."""
     return sum(
         1 for inst in list(grid_state["instances"].values())
-        if inst["status"] not in INACTIVE_STATUSES
+        if inst["status"] not in INACTIVE_STATUSES and inst["status"] != "PAUSED"
     )
 
 
 def cache_position(inst, key, pos):
-    """
-    Кешує позицію для UI (size, avg, pnl).
-    Оновлює inst["last_price"] і grid_state["last_prices"].
-    """
+    """Кешує позицію для UI (size, avg, pnl). Оновлює last_price."""
     if pos and float(pos.get("size", 0)) > 0:
         data = {
             "size": float(pos.get("size", 0)),
@@ -103,7 +106,10 @@ def cache_position(inst, key, pos):
 
 
 def persist_cycle(key, inst):
-    """Зберігає поточний цикл на Диск."""
+    """
+    Зберігає поточний цикл на Диск.
+    trade_id зберігається автоматично (він у складі cycle).
+    """
     c = dict(inst["cycle"])
     c["paused"] = bool(inst.get("paused"))
     c["cycle_id"] = inst.get("cycle_id", 0)
@@ -111,7 +117,7 @@ def persist_cycle(key, inst):
 
 
 def load_cycle_into_instance(key, inst, cycle_dict):
-    """Відновлює поля циклу з Диска в inst["cycle"]."""
+    """Відновлює поля циклу з Диска в inst["cycle"] + trade_id у inst."""
     if not isinstance(cycle_dict, dict):
         return
     c = inst["cycle"]
@@ -125,6 +131,11 @@ def load_cycle_into_instance(key, inst, cycle_dict):
         inst["cycle_id"] = int(cid)
     else:
         inst["cycle_id"] = inst.get("cycle_id") or 0
+    # trade_id — у inst для UI, навіть якщо cycle не повний
+    tid = cycle_dict.get("trade_id")
+    if tid:
+        inst["trade_id"] = tid
+        c["trade_id"] = tid
 
 
 def ensure_instance_loaded(key):
@@ -172,10 +183,7 @@ def ensure_instance_loaded(key):
 
 
 def create_instance(key):
-    """
-    Створює новий інстанс. Валідує ключ.
-    Повертає (ok, msg).
-    """
+    """Створює новий інстанс. Валідує ключ. Повертає (ok, msg)."""
     with _engine_lock:
         k = (key or "").strip().upper()
         sym, direction = split_key(k)
@@ -199,14 +207,14 @@ def create_instance(key):
 
 
 def delete_instance(key):
-    """Видаляє інстанс (тільки якщо IDLE)."""
+    """Видаляє інстанс (тільки якщо IDLE або PAUSED)."""
     with _engine_lock:
         k = (key or "").strip().upper()
         if not k:
             return False
 
         inst = grid_state["instances"].get(k)
-        if inst and inst["status"] not in INACTIVE_STATUSES:
+        if inst and inst["status"] not in INACTIVE_STATUSES and inst["status"] != "PAUSED":
             return False
 
         storage.delete_instance(k)
@@ -237,9 +245,12 @@ def set_active(key):
 
 def start_instance(key):
     """
-    Старт/зняти паузу.
-    Якщо статус не IDLE — просто знімає паузу.
-    Якщо IDLE — перевіряє ліміт MAX_ACTIVE_BOTS і стартує новий цикл.
+    Старт бота.
+
+    - IDLE або PAUSED → старт нового циклу (з перевіркою ліміту).
+      У cycle.start_new_cycle_for генерується новий trade_id.
+    - Активний статус (RUNNING / WAITING_BASE_FILL / WAITING_TRAILING) →
+      просто знімаємо паузу (цикл продовжується).
     """
     with _engine_lock:
         k = (key or "").strip().upper()
@@ -247,27 +258,34 @@ def start_instance(key):
         if not inst:
             return False
 
-        if inst["status"] not in INACTIVE_STATUSES:
+        if inst["status"] in ("IDLE", "PAUSED"):
             inst["paused"] = False
             inst["cycle"]["paused"] = False
-            persist_cycle(k, inst)
-            add_grid_log(f"[{k}] Знято паузу", "system", k)
-            return True
 
-        if count_active() >= MAX_ACTIVE_BOTS:
-            add_grid_log(f"[{k}] Ліміт активних ботів ({MAX_ACTIVE_BOTS})", "system", k)
-            return False
+            if count_active() >= MAX_ACTIVE_BOTS:
+                add_grid_log(f"[{k}] Ліміт активних ботів ({MAX_ACTIVE_BOTS})", "system", k)
+                return False
 
-        ok = cycle.start_new_cycle_for(k, inst)
-        if ok:
-            inst["paused"] = False
-            inst["cycle"]["paused"] = False
-            persist_cycle(k, inst)
-        return ok
+            ok = cycle.start_new_cycle_for(k, inst)
+            if ok:
+                inst["paused"] = False
+                inst["cycle"]["paused"] = False
+                persist_cycle(k, inst)
+                add_grid_log(
+                    f"[{k}] Старт нового циклу (trade_id={inst.get('trade_id')})",
+                    "system", k
+                )
+            return ok
+
+        inst["paused"] = False
+        inst["cycle"]["paused"] = False
+        persist_cycle(k, inst)
+        add_grid_log(f"[{k}] Знято паузу", "system", k)
+        return True
 
 
 def pause_instance(key):
-    """Пауза (цикл продовжує існувати, але не тікає)."""
+    """Пауза (цикл зберігається, але не тікає)."""
     with _engine_lock:
         k = (key or "").strip().upper()
         inst = grid_state["instances"].get(k)
@@ -306,14 +324,12 @@ def tick_all():
     """
     Один тік для всіх інстансів.
 
-    Алгоритм:
     1. maybe_retry_recovery().
     2. Для кожного (key, inst):
-       - якщо paused або status in (IDLE, PAUSED):
-         - якщо position_cache_ts > 30 с — оновити кеш позиції
-         - continue
-       - за статусом: check_position / check_trailing / check_base_fill
-       - оновити inst["last_update"]
+       - paused або status in (IDLE, PAUSED): оновлюємо кеш позиції раз на 30с, continue.
+       - status == RUNNING → cycle.check_position
+       - status == WAITING_TRAILING → cycle.check_trailing
+       - status == WAITING_BASE_FILL → cycle.check_base_fill
     """
     with _engine_lock:
         recovery.maybe_retry_recovery()
@@ -358,21 +374,7 @@ def flush_logs(force=False):
 
 
 def engine_loop():
-    """
-    Нескінченний цикл двигуна.
-
-    Алгоритм:
-    1. Ініціалізація полів grid_state.
-    2. Завантаження logs/stats/history з Диска (якщо порожні).
-    3. Лог «Grid Bot engine запущено».
-    4. recovery.recover_all().
-    5. Цикл while grid_state["running"]:
-       - tick_all()
-       - кожні 45 с — освіжити stats/history
-       - flush_logs()
-       - оновити last_update
-       - sleep(poll_interval)
-    """
+    """Нескінченний цикл двигуна."""
     grid_state.setdefault("stats", {})
     grid_state.setdefault("history", [])
     grid_state.setdefault("positions_cache", {})
