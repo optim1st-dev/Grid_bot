@@ -1,8 +1,7 @@
 """
 grid_bot/web/chart_panel.py — панель графіка Grid Bot.
 
-v1.05:
-- додано canvas #chartOverlay поверх графіка для точних маркерів (час+ціна)
+Додано кнопку «🔵 Маркери» (toggle всіх маркерів: історія + поточний).
 """
 
 
@@ -20,6 +19,7 @@ def render_block_chart(state: dict) -> str:
           <button type="button" class="tf-btn btn-blue" data-tf="15" onclick="selectTf('15')">M15</button>
           <button type="button" class="tf-btn btn-gray" data-tf="60" onclick="selectTf('60')">H1</button>
           <button type="button" class="tf-btn btn-gray" data-tf="240" onclick="selectTf('240')">H4</button>
+          <button type="button" class="btn-gray" id="chartMarkersBtn" onclick="toggleMarkers()" style="padding:6px 9px;font-size:11px;">🔵 Маркери</button>
           <button type="button" class="btn-gray" id="chartFullscreenBtn" onclick="toggleChartFullscreen()" style="padding:6px 9px;font-size:11px;">⛶ Розгорнути</button>
         </div>
       </div>
@@ -29,12 +29,10 @@ def render_block_chart(state: dict) -> str:
         <div id="chartTooltip"></div>
       </div>
       <div class="legend">
-        <span><b style="color:#ffffff;">┄</b> P1</span>
         <span><b style="color:#f59e0b;">┄</b> Safety</span>
         <span><b style="color:#3b82f6;">━</b> Avg</span>
         <span><b style="color:#089981;">┄</b> TP</span>
         <span><b style="color:#f23645;">┄</b> SL</span>
-        <span><b style="color:#ffffff;">━</b> Live</span>
         <span><b style="color:#3b82f6;">▲/▼</b> Вхід</span>
         <span><b style="color:#f59e0b;">▲/▼</b> Safety filled</span>
         <span><b style="color:#089981;">$</b> TP exit</span>
