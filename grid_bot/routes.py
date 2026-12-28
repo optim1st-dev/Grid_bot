@@ -1,8 +1,8 @@
 """
 grid_bot/routes.py — HTTP API + рендер сторінки Grid Bot.
 
-v1.02: /api/chart_data віддає entry_ts, entry_price, safety_fills, safety_qtys,
-       а також last_exit (для маркера останнього TP/SL з історії).
+/api/chart_data додає "markers" — всі маркери для символу (з журналу markers.json).
+last_exit прибрано (замінюється маркерами).
 """
 
 import time
@@ -17,6 +17,7 @@ from grid_bot import engine
 from grid_bot import cycle
 from grid_bot import exchange
 from grid_bot import storage
+from grid_bot import markers as markers_mod
 from core import account as core_account
 from core import bybit_client as core_bybit
 
@@ -279,8 +280,7 @@ def api_state():
 @bp.route("/api/chart_data")
 def api_chart_data():
     """
-    GET /api/chart_data — kline + рівні циклу + маркери для графіка.
-    ?tf=15 (1/5/15/60/240) &limit=300
+    GET /api/chart_data — kline + рівні циклу + ВСІ маркери для символу.
     """
     try:
         _auto_active_key()
@@ -307,23 +307,7 @@ def api_chart_data():
 
         c = inst["cycle"] if inst else {}
 
-        # v1.02: last_exit з history (останнє закриття TP/SL для цього key)
-        last_exit = None
-        try:
-            hist = grid_state.get("history") or []
-            for rec in reversed(hist):
-                if rec.get("key") == k and rec.get("exit_ts"):
-                    last_exit = {
-                        "ts": int(rec["exit_ts"]),
-                        "price": float(rec.get("exit_price") or 0),
-                        "reason": rec.get("exit_reason") or rec.get("reason") or "",
-                        "pnl": rec.get("pnl"),
-                        "pnl_pct": rec.get("pnl_pct"),
-                        "cycle_id": rec.get("cycle_id"),
-                    }
-                    break
-        except Exception:
-            pass
+        all_markers = markers_mod.get_markers_for_symbol(sym) if sym else []
 
         return jsonify({
             "key": k,
@@ -342,11 +326,8 @@ def api_chart_data():
                 "avg_price": c.get("avg_price", 0),
                 "tp": c.get("tp", 0),
                 "sl": c.get("sl", 0),
-                "entry_ts": c.get("entry_ts", 0),
-                "entry_price": c.get("entry_price", 0),
-                "safety_fills": c.get("safety_fills") or [],
             },
-            "last_exit": last_exit,
+            "markers": all_markers,
         })
     except Exception as e:
         tb = traceback.format_exc()
