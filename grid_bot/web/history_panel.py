@@ -4,6 +4,9 @@ grid_bot/web/history_panel.py — панель статистики та іст�
 render_block_history(state) → HTML:
 - «Статистика» з контейнером statsBox (заповнюється з JS)
 - «Історія виконаних угод» — таблиця historyBody (12 колонок)
+
+v1.08: перша колонка перейменована з «Цикл» на «Trade ID»
+       (значення беруться з trade_id або #cycle_id для старих записів).
 """
 
 
@@ -22,7 +25,7 @@ def render_block_history(state: dict) -> str:
         <table>
           <thead>
             <tr>
-              <th>Цикл</th>
+              <th>Trade ID</th>
               <th>Символ</th>
               <th>Напрям</th>
               <th>P1</th>
